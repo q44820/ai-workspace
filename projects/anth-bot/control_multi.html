@@ -277,31 +277,22 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#1f6feb;cursor:pointer}
 
   <div class="card" style="margin-top:12px">
     <h2>
-      <span>多标的实盘成交记录 <span class="s" id="trackSplitStat" style="font-weight:400;margin-left:6px"></span></span>
+      <span>实盘结算账单 <span class="s" id="trackSplitStat" style="font-weight:400;margin-left:6px"></span></span>
       <span class="row">
         <button class="btn-tab active" id="fltAll" type="button">全部</button>
-        <button class="btn-tab" id="fltRecovery" type="button">异常开仓回补</button>
-        <button class="btn-tab" id="fltTaker" type="button">主轨·吃单</button>
-        <button class="btn-tab" id="fltMaker" type="button">双轨制·挂单</button>
+        <button class="btn-tab" id="fltMaker" type="button">双轨挂单</button>
+        <button class="btn-tab" id="fltTaker" type="button">主轨吃单</button>
+        <button class="btn-tab" id="fltRecovery" type="button">单腿回补</button>
       </span>
     </h2>
     <div class="tw">
       <table>
         <thead><tr>
-          <th>#</th><th>时间(北京)</th><th>来源 / 备注</th><th>币种 / 配对 / 方向</th><th>持仓</th><th>双腿耗时</th><th>入场 bp</th><th>出场 bp</th><th>滑点 bp</th><th>收益 bp</th><th>已对账净盈亏 U</th><th>三所总权益复核</th><th>策略估算 U（非实盘结算）</th><th>手续费 U（回补为实收）</th><th>出场原因</th>
+          <th># / 时间</th><th>类型</th><th>标的 / 方向</th><th>持仓</th><th>收益 bp</th><th>实盘净盈亏 U</th><th>手续费 U</th><th>说明</th>
         </tr></thead>
-        <tbody id="tb"><tr><td colspan="15" class="s">暂无实盘成交</td></tr></tbody>
+        <tbody id="tb"><tr><td colspan="8" class="s">暂无实盘成交</td></tr></tbody>
       </table>
     </div>
-  </div>
-
-  <div class="card" style="margin-top:12px">
-    <h2>开仓回补明细 <span class="s" id="recoveryCount"></span></h2>
-    <div class="tw"><table>
-      <thead><tr><th>时间（北京）</th><th>标的</th><th>首腿成交</th><th>回补成交</th>
-      <th>已核实净额 U</th><th>估算净额 U</th><th>估算手续费 U</th><th>原因</th></tr></thead>
-      <tbody id="recoveryRows"></tbody>
-    </table></div>
   </div>
   <div style="margin-top:12px">
     <div class="card" style="padding:10px 16px">
@@ -489,45 +480,53 @@ function billRows(trades, recoveries, pending, filter) {
   }
   return list.sort((a,b) => b.time-a.time).slice(0,50);
 }
+function billSourceTag(row) {
+  const src = row.billSource;
+  if (src === "suspect") return '<span class="tag tag-p" style="background:#3a1d1d;color:#f87171">异常已剔除</span>';
+  if (src === "exchange_api") return '<span class="tag tag-m" style="background:#123325;color:#34d399">实账</span>';
+  return '<span class="tag" style="background:#1e293b;color:#94a3b8">回执</span>';
+}
 function recoveryBillRow(r) {
   const tr = document.createElement("tr");
-  const cell = (text, span=1, style="s") => {
-    const td=tr.insertCell();
-    td.textContent=text;
-    td.colSpan=span;
-    td.className=style;
+  const cell = (html, style="s", title="") => {
+    const td = tr.insertCell();
+    td.innerHTML = html;
+    td.className = style;
+    if (title) td.title = title;
     return td;
   };
-  const confirmed=Number.isSafeInteger(r.pnlVerifiedNano);
-  const u = n => (n/1e9).toFixed(6)+" U";
-  const amount = (phase, field) => {
-    const n=r.recoverySettlement?.[field];
-    if (Number.isSafeInteger(n)) return u(n);
-    const orders=r[phase] || [];
-    if (orders.some(o => !o.quantityConfirmed || (o.filled>0 && !(o.avgPx>0 && o.priceConfirmed))))
-      return "待回执";
-    return orders.reduce((sum,o)=>sum+(o.filled>0 ? o.filled*o.avgPx : 0),0).toFixed(6)+" U（回执）";
-  };
-  const venues=new Set((r.opening || []).filter(o=>o.filled>0).map(o=>o.venue));
-  const finished=r.flatVerified===true && r.phase==="closed";
-  cell("回补").title=r.id;
-  cell(bj(r.resolvedAt || r.t));
-  cell((venues.size===1 ? "单腿回补" : "开仓回补")+" · "+(finished ? "已归零" : "处理中"),1,"yel");
-  cell(r.sym+" · "+r.pk);
-  cell("开仓成交额 "+amount("opening","openingNano")+" ｜ 回补成交额 "+amount("closing","closingNano"),6);
-  cell(confirmed ? sg(r.pnlVerifiedNano/1e9,6) : (finished ? "待核账" : "待结算"),1,confirmed ? cls(r.pnlVerifiedNano) : "s");
-  cell("—");
-  cell(Number.isFinite(r.u) ? sg(r.u,6) : "—");
-  cell(Number.isSafeInteger(r.recoverySettlement?.feeNano) ? u(r.recoverySettlement.feeNano) : "待核账");
-  cell(r.reason || "—");
+  const confirmed = Number.isSafeInteger(r.pnlVerifiedNano);
+  const finished = r.flatVerified === true && r.phase === "closed";
+  const suspect = r.billSource === "suspect";
+  const feeN = r.recoverySettlement?.feeNano;
+  const openN = r.recoverySettlement?.openingNano;
+  const closeN = r.recoverySettlement?.closingNano;
+  const detailTip = "开仓 " + (Number.isSafeInteger(openN) ? (openN/1e9).toFixed(2)+"U" : "—")
+    + " / 回补 " + (Number.isSafeInteger(closeN) ? (closeN/1e9).toFixed(2)+"U" : "—");
+  cell(`<span class="s">回补</span><br><small>${bj(r.resolvedAt || r.t)}</small>`, "s", r.id);
+  cell(`<span class="tag" style="background:#332712;color:#fbbf24">${finished ? "单腿·已归零" : "单腿·处理中"}</span>`);
+  cell(`<b>${r.sym}</b> · ${r.pk}`, "", detailTip);
+  cell(finished ? "已归零" : "处理中", finished ? "s" : "yel");
+  cell("—", "s", detailTip);
+  if (suspect) {
+    cell(`<span class="yel">异常已剔除</span><br><small>原回执 ${Number.isFinite(r.u)?sg(r.u,2):"—"}U</small>`, "yel", "单腿回执价格异常，不计入实盘总盈亏");
+  } else if (confirmed) {
+    const v = r.pnlVerifiedNano / 1e9;
+    cell(`<b>${sg(v, 4)}</b> ${billSourceTag(r)}`, cls(v), detailTip);
+  } else {
+    cell(finished ? "核账中" : "待结算", "s");
+  }
+  cell(Number.isSafeInteger(feeN) ? (feeN/1e9).toFixed(4) : "—");
+  cell(r.reason || "—", "s");
   return tr.outerHTML;
 }
 function verifiedCell(row) {
-  if (Number.isSafeInteger(row.pnlLedgerBeforeReviewNano)) return '<td class="yel">'+sg(row.pnlLedgerBeforeReviewNano/1e9,6)+'（待复查）</td>';
-  if (!Number.isSafeInteger(row.pnlVerifiedNano)) return '<td class="s">待核对</td>';
+  if (row.billSource === "suspect") return '<td class="yel">异常已剔除</td>';
+  if (!Number.isSafeInteger(row.pnlVerifiedNano)) return '<td class="s">核账中</td>';
   const value = row.pnlVerifiedNano / 1e9;
-  const stamp = row.ledgerLastVerifiedAt;
-  return '<td class="'+cls(value)+'">'+sg(value,6)+(stamp ? '<br><small>上次核实 '+bj(stamp)+'</small>' : '')+'</td>';
+  const rev = row.equityReview || {};
+  const revTip = rev.deltaNano != null ? `三所权益变动 ${sg(rev.deltaNano/1e9,4)}U` : "";
+  return `<td class="${cls(value)}" title="${revTip}"><b>${sg(value,4)}</b> ${billSourceTag(row)}</td>`;
 }
 function trackPnlText(label, trades) {
   const pnl = summarizeExchangeLedger(trades);
@@ -613,30 +612,15 @@ function draw(d){
   $("tradeMeta").textContent = outcomes.join(' / ')+' ｜ 成交额 '+f2(vol)+' U';
   $("balanceSample").textContent = '只汇总已核对的成交、手续费和资金费；待核对不计入净盈亏或胜率。';
   const recoveries = d.recoveries || [];
-  const recoveryBody = $("recoveryRows");
-  recoveryBody.replaceChildren();
-  $("recoveryCount").textContent = recoveries.length+" 笔";
-  const executions = orders => (orders || []).filter(o => o.filled > 0).map(o =>
-    o.venue+" "+(o.isBuy ? "买 " : "卖 ")+o.filled+" @ "+(o.avgPx ?? "待核价")).join(" / ") || "无成交";
-  for (const r of [...recoveries].reverse()) {
-    const tr = recoveryBody.insertRow();
-    const confirmed = Number.isSafeInteger(r.pnlVerifiedNano) ? sg(r.pnlVerifiedNano/1e9,6) : "待核对";
-    const estimate = Number.isFinite(r.u) ? sg(r.u,6) : "缺少完整回执";
-    const fees = Number.isFinite(r.estimatedFees) ? r.estimatedFees.toFixed(6) : "—";
-    for (const cell of [bj(r.t),r.sym,executions(r.opening),executions(r.closing),confirmed,estimate,fees,r.reason]) {
-      tr.insertCell().textContent = cell ?? "—";
-    }
-  }
   const paid = summarizeExchangeLedger(recoveries);
   const totalNet = verified.total + paid.total;
   if (verified.count + paid.count) {
-    $("netPnl").textContent = sg(totalNet, 6)+" U";
+    $("netPnl").textContent = sg(totalNet, 4)+" U";
     $("netPnl").className = "v "+cls(totalNet);
   }
-  if (verified.count) $("wrTxt").textContent = "已核实配对单胜率 "+(verified.wins/verified.count*100).toFixed(0)+"%";
-  $("balanceSample").textContent = "配对平仓 "+sg(verified.total,6)+" U ｜ 开仓回补 "+sg(paid.total,6)+
-    " U（已核实 "+paid.count+"/"+recoveries.length+"） ｜ 合计只含已核实金额";
-  if (d.entryReconciliationPending) $("balanceSample").textContent += " ｜ 开仓回执核对中";
+  if (verified.count) $("wrTxt").textContent = "配对单胜率 "+(verified.wins/verified.count*100).toFixed(0)+"%";
+  $("balanceSample").textContent = "配对平仓 "+sg(verified.total,4)+" U ｜ 单腿回补 "+sg(paid.total,4)+
+    " U（已核 "+paid.count+"/"+recoveries.length+"，异常回执自动剔除）";
   const eq = loss.equityTotal;
   const nl = Number(loss.netLoss || 0), lim = Number(loss.limitUsd || 5);
   const rem = Math.max(0, lim - nl);
@@ -818,14 +802,15 @@ function draw(d){
   $("trackSplitStat").textContent = "已对账净盈亏 ｜ " + tracks.join(" ｜ ");
   const rows = billRows(liveTrades, recoveries, d.pendingRecovery, tradeFilter);
   $("tb").innerHTML = rows.length ? rows.map(({r,index,recovery})=>recovery ? recoveryBillRow(r) : `<tr>
-    <td>${index}</td><td>${bj(r.t)}</td>
-    <td style="text-align:left">${r.track === "maker" || r.track === "taker" ? trackBadge(r.track, r.trackLabel, r.note) : "未分类"}</td>
-    <td>${r.pair||""} ${r.dir||""}</td><td>${dur(r.hold)}</td>
-    <td>${r.openMs==null?"—":Math.round(r.openMs)+"ms"}</td>
-    <td>${sg(r.inS)}</td><td>${sg(r.outS)}</td><td class="${Number(r.slipBp||0)>2?"neg":""}">${r.slipBp==null?"—":sg(r.slipBp)}</td><td class="${cls(r.bp)}">${sg(r.bp)}</td>
-    ${verifiedCell(r)}${equityReviewCell(r)}<td class="s">${r.u==null?"—":sg(r.u,4)}</td><td class="s">${r.fees==null?"—":Number(r.fees).toFixed(4)}</td>
+    <td><b>#${index}</b><br><small class="s">${bj(r.t)}</small></td>
+    <td>${r.track === "maker" || r.track === "taker" ? `<span class="tag ${r.track==="maker"?"tag-p":"tag-m"}">${r.track==="maker"?"双轨挂单":"主轨吃单"}</span>` : '<span class="tag">其他</span>'}</td>
+    <td style="text-align:left"><b>${r.pair||""}</b><br><small class="s">${r.dir||""}</small></td>
+    <td>${dur(r.hold)}</td>
+    <td class="${cls(r.bp)}" title="入场 ${sg(r.inS)}bp / 出场 ${sg(r.outS)}bp / 滑点 ${r.slipBp==null?"—":sg(r.slipBp)}bp / 耗时 ${r.openMs==null?"—":Math.round(r.openMs)+"ms"}"><b>${sg(r.bp)}bp</b></td>
+    ${verifiedCell(r)}
+    <td class="s">${r.fees==null?"—":Number(r.fees).toFixed(4)}</td>
     <td style="text-align:left">${r.reason||"—"}</td>
-  </tr>`).join("") : '<tr><td colspan="15" class="s">暂无该分类实盘成交</td></tr>';
+  </tr>`).join("") : '<tr><td colspan="8" class="s">暂无该分类实盘成交</td></tr>';
 
   const ol = [...(d.olog||[])].reverse().slice(0, 80);
   $("ol").innerHTML = ol.map(e=>`<tr><td>${bj(e.t)}</td><td class="${e.kind==="err"?"neg":e.kind==="fill"?"pos":""}">${e.kind||""}</td><td style="text-align:left;white-space:normal">${e.msg||""}</td></tr>`).join("");

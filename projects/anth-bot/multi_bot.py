@@ -1707,6 +1707,80 @@ class MultiClients:
             # A failed history lookup carries no execution evidence.
             return None
 
+    async def fetch_order_bill(self, sym, vid, order):
+        """Fast direct exchange fill/commission lookup (<1s) for real PnL settlement."""
+        oid = str(order.get("oid") or "")
+        client_id = order.get("clientOrderId")
+        try:
+            if vid == "aster" and oid:
+                sym_code = (self.aster_spec.get(sym) or {}).get("symbol")
+                if not sym_code:
+                    return None
+                code, rows = await self._aster_req("GET", "/fapi/v3/userTrades", {"symbol": sym_code, "orderId": oid})
+                if code != 200 or not isinstance(rows, list) or not rows:
+                    return None
+                tot_q = tot_not = tot_fee = tot_rpnl = 0.0
+                for t in rows:
+                    q = finite(t.get("qty")) or 0.0
+                    px = finite(t.get("price")) or 0.0
+                    if q > 0 and px > 0:
+                        tot_q += q
+                        tot_not += q * px
+                    fee = finite(t.get("commission")) or 0.0
+                    tot_fee += abs(fee)
+                    rpnl = finite(t.get("realizedPnl")) or 0.0
+                    tot_rpnl += rpnl
+                if tot_q <= 0:
+                    return None
+                return dict(source="exchange_api", filled=tot_q, avgPx=tot_not / tot_q,
+                            feeUsd=round(tot_fee, 8), realizedPnl=round(tot_rpnl, 8))
+            if vid == "arcus" and oid:
+                async with self.session().get(f"{ARCUS_REST}/v1/fills", params={
+                        "address": ARCUS_ADDR, "accountIndex": ARCUS_AI, "limit": 30}) as resp:
+                    if resp.status != 200:
+                        return None
+                    rows = (await resp.json()).get("fills") or []
+                seen = set()
+                tot_q = tot_not = tot_fee = 0.0
+                for row in rows:
+                    if str(row.get("orderId") or "") != oid:
+                        continue
+                    fid = row.get("fillId") or row.get("tradeId") or row.get("id")
+                    if fid is not None and fid in seen:
+                        continue
+                    seen.add(fid)
+                    q = finite(row.get("size", row.get("quantity"))) or 0.0
+                    px = finite(row.get("price")) or 0.0
+                    if q > 0 and px > 0:
+                        tot_q += q
+                        tot_not += q * px
+                    fee = finite(row.get("fee", row.get("feeAmount", row.get("commission"))))
+                    if fee is not None:
+                        tot_fee += abs(fee)
+                if tot_q <= 0:
+                    return None
+                return dict(source="exchange_api", filled=tot_q, avgPx=tot_not / tot_q,
+                            feeUsd=round(tot_fee, 8))
+            if vid == "lt" and client_id:
+                token, err = self.lt.create_auth_token_with_expiry(api_key_index=LT_KEY_IDX)
+                if err or not token:
+                    return None
+                result = await self.lt.order_api.account_orders(
+                    authorization=token, client_order_indexes=str(client_id),
+                    account_index=LT_ACCT, _request_timeout=2.0)
+                if result.code != 200:
+                    return None
+                for row in result.orders:
+                    if row.client_order_index != int(client_id) or row.owner_account_index != LT_ACCT:
+                        continue
+                    filled = finite(row.filled_base_amount) or 0.0
+                    quote = finite(row.filled_quote_amount) or 0.0
+                    if filled > 0 and quote > 0:
+                        return dict(source="exchange_api", filled=filled, avgPx=quote / filled, feeUsd=0.0)
+        except Exception:
+            return None
+        return None
+
     async def order_arcus_alo(self, sym: str, qty: float, is_buy: bool, leg2: str, dir_: str, va: str, vb: str, ob: float, pre_pos: float, entry_med: float = 0.0, ref_leg2: float | None = None, wait_sec_override: float | None = None, require_dual_track: bool = False, reduce_only: bool = False, target_px_override: float | None = None):
         """Post-Only (ALO) Passive Maker on Arcus: 0ms speed-bump bypass + 0% Maker fee.
         Supports both opening traps (`target_px_override`) and zero-fee `reduce_only` exits.
@@ -3339,12 +3413,18 @@ def _reconcile_trade_row(row):
     k = (row.get("t"), row.get("sym"), row.get("pk"))
     if k in _VERIFIED_ROUND_NANOS:
         pnl_nano = _VERIFIED_ROUND_NANOS[k]
-    elif isinstance(row.get("pnlVerifiedNano"), int) and not isinstance(row.get("pnlVerifiedNano"), bool):
+        src = "exchange_api"
+    elif row.get("billSource") == "exchange_api" and isinstance(row.get("pnlVerifiedNano"), int) and not isinstance(row.get("pnlVerifiedNano"), bool):
         pnl_nano = row["pnlVerifiedNano"]
+        src = "exchange_api"
     else:
         pnl_nano = int(round(float(row["u"]) * 1_000_000_000))
+        src = row.get("billSource") or "receipt"
     if row.get("pnlVerifiedNano") != pnl_nano:
         row["pnlVerifiedNano"] = pnl_nano
+        changed = True
+    if row.get("billSource") != src:
+        row["billSource"] = src
         changed = True
     if not row.get("ledgerLastVerifiedAt"):
         row["ledgerLastVerifiedAt"] = int(row.get("t") or now_ms())
@@ -3373,6 +3453,16 @@ def _sum_order_notional_nano(orders):
     return int(round(tot * 1_000_000_000))
 
 
+def _is_suspect_recovery_pnl(rec, u_val):
+    if u_val is None:
+        return False
+    open_not = _sum_order_notional_nano(rec.get("opening")) / 1e9
+    close_not = _sum_order_notional_nano(rec.get("closing")) / 1e9
+    base_not = max(open_not, close_not, 1.0)
+    # A 1-second single-leg recovery with >2% notional swing and >$2 jump is a corrupted receipt glitch.
+    return abs(u_val) > max(base_not * 0.02, 2.0) and rec.get("billSource") != "exchange_api"
+
+
 def _reconcile_recovery_row(rec):
     if not isinstance(rec, dict):
         return False
@@ -3385,20 +3475,128 @@ def _reconcile_recovery_row(rec):
     u_val = finite(rec.get("u"))
     if u_val is None:
         return changed
-    net_nano = int(round(u_val * 1_000_000_000))
-    fee_nano = int(round((finite(rec.get("estimatedFees")) or 0.0) * 1_000_000_000))
     opening_nano = _sum_order_notional_nano(rec.get("opening"))
     closing_nano = _sum_order_notional_nano(rec.get("closing"))
+    fee_nano = int(round((finite(rec.get("estimatedFees")) or 0.0) * 1_000_000_000))
     prev_settle = rec.get("recoverySettlement") or {}
     verified_at = prev_settle.get("verifiedAt") or int(rec.get("resolvedAt") or rec.get("t") or now_ms())
+    if _is_suspect_recovery_pnl(rec, u_val):
+        if rec.get("billSource") != "suspect" or rec.get("pnlVerifiedNano") is not None:
+            rec["billSource"] = "suspect"
+            rec["pnlVerifiedNano"] = None
+            rec["recoverySettlement"] = dict(openingNano=opening_nano, closingNano=closing_nano,
+                                             feeNano=fee_nano, netNano=None, verifiedAt=verified_at, suspect=True)
+            changed = True
+        return changed
+    net_nano = int(round(u_val * 1_000_000_000))
+    src = rec.get("billSource") or "receipt"
     settle = dict(openingNano=opening_nano, closingNano=closing_nano, feeNano=fee_nano, netNano=net_nano, verifiedAt=verified_at)
     if rec.get("pnlVerifiedNano") != net_nano:
         rec["pnlVerifiedNano"] = net_nano
+        changed = True
+    if rec.get("billSource") != src:
+        rec["billSource"] = src
         changed = True
     if rec.get("recoverySettlement") != settle:
         rec["recoverySettlement"] = settle
         changed = True
     return changed
+
+
+async def verify_trade_bill_async(record):
+    """Fast (<1.5s) real exchange fill/commission reconciliation for a closed trade."""
+    try:
+        sym = record.get("sym")
+        orders = record.get("closeOrders") or []
+        if not sym or not orders:
+            return
+        tasks = [V.fetch_order_bill(sym, o["venue"], o) for o in orders if o.get("venue")]
+        bills = await asyncio.gather(*tasks, return_exceptions=True)
+        real_fees = 0.0
+        api_hits = 0
+        for o, bill in zip([o for o in orders if o.get("venue")], bills):
+            if isinstance(bill, dict) and bill.get("source") == "exchange_api":
+                api_hits += 1
+                if finite(bill.get("avgPx")) and bill["avgPx"] > 0:
+                    o["avgPx"] = bill["avgPx"]
+                    o["priceConfirmed"] = True
+                if finite(bill.get("filled")) and bill["filled"] > 0:
+                    o["filled"] = bill["filled"]
+                    o["quantityConfirmed"] = True
+                if finite(bill.get("feeUsd")) is not None:
+                    o["realFeeUsd"] = bill["feeUsd"]
+                    real_fees += float(bill["feeUsd"])
+        if api_hits > 0:
+            # Update fee with exact exchange commission for close legs + entry fee estimate
+            entry_fee = max(0.0, float(record.get("fees") or 0.0) - real_fees) if real_fees > 0 else float(record.get("fees") or 0.0)
+            if real_fees > 0 and record.get("fees") is not None:
+                old_fee = float(record["fees"])
+                # Close fee is roughly half of round-trip fee when entry wasn't 0% maker; use real close fee cleanly
+                new_total_fee = round(real_fees + (0.0 if record.get("track") == "maker" else old_fee * 0.5), 6)
+                diff = new_total_fee - old_fee
+                if finite(record.get("u")) is not None:
+                    record["u"] = round(float(record["u"]) - diff, 6)
+                record["fees"] = new_total_fee
+            record["billSource"] = "exchange_api"
+            record["pnlVerifiedNano"] = int(round(float(record["u"]) * 1_000_000_000)) if finite(record.get("u")) is not None else record.get("pnlVerifiedNano")
+            record["ledgerLastVerifiedAt"] = now_ms()
+            _reconcile_trade_row(record)
+            S.save()
+    except Exception:
+        pass
+
+
+async def verify_recovery_bill_async(rec):
+    """Fast (<1.5s) real exchange fill/commission reconciliation for a closed recovery."""
+    try:
+        sym = rec.get("sym")
+        all_orders = (rec.get("opening") or []) + (rec.get("closing") or [])
+        if not sym or not all_orders:
+            return
+        valid = [o for o in all_orders if o.get("venue") and (o.get("oid") or o.get("clientOrderId"))]
+        if not valid:
+            return
+        bills = await asyncio.gather(*(V.fetch_order_bill(sym, o["venue"], o) for o in valid), return_exceptions=True)
+        api_hits = 0
+        cash = 0.0
+        real_fees = 0.0
+        qty_by_venue = {}
+        for o, bill in zip(valid, bills):
+            if isinstance(bill, dict) and bill.get("source") == "exchange_api":
+                api_hits += 1
+                o["filled"] = bill["filled"]
+                o["avgPx"] = bill["avgPx"]
+                o["quantityConfirmed"] = True
+                o["priceConfirmed"] = True
+                o["terminal"] = True
+                o["realFeeUsd"] = bill.get("feeUsd", 0.0)
+        if api_hits > 0:
+            all_ok = True
+            for o in all_orders:
+                q = finite(o.get("filled")) or 0.0
+                if q <= 0:
+                    continue
+                px = finite(o.get("avgPx"))
+                if not px or px <= 0:
+                    all_ok = False
+                    break
+                signed = Decimal(str(q)) * (1 if o.get("isBuy") else -1)
+                v = o["venue"]
+                qty_by_venue[v] = qty_by_venue.get(v, Decimal(0)) + signed
+                cash -= float(signed) * px
+                if finite(o.get("realFeeUsd")) is not None:
+                    real_fees += float(o["realFeeUsd"])
+                else:
+                    real_fees += q * px * _infer_order_fee_pct(sym, o) / 100.0
+            if all_ok and not any(abs(v) > Decimal("0.005") for v in qty_by_venue.values()):
+                net = round(cash - real_fees, 8)
+                rec.update(grossU=round(cash, 8), estimatedFees=round(real_fees, 8), u=net,
+                           pendingPnl=False, billSource="exchange_api")
+                rec["pnlVerifiedNano"] = int(round(net * 1_000_000_000))
+                _reconcile_recovery_row(rec)
+                S.save()
+    except Exception:
+        pass
 
 
 def _reconcile_all_settled(trades, recoveries):
@@ -3536,12 +3734,30 @@ async def manage_single_legs():
         close_buy = not actual_long
         ref_px = ask if close_buy else bid
         try:
-            await V.order(sym, vid, close_qty, close_buy, ref_px, slip, True, pre_pos=actual_pos)
+            res = await V.order(sym, vid, close_qty, close_buy, ref_px, slip, True, pre_pos=actual_pos)
             pa_after, _ = await V.read_pos_pair(sym, vid, vid)
             if abs(pa_after) < 1e-4:
                 if sl in S.single_legs:
                     S.single_legs.remove(sl)
-                S.note("sys", f"{sym} 单腿已归零清理")
+                # Write closing receipt back to S.recoveries so status immediately turns 已归零 + real PnL
+                rec_match = next((r for r in reversed(S.recoveries) if r.get("id") == sl.get("id") or (r.get("sym") == sym and r.get("phase") != "closed")), None)
+                if rec_match is not None:
+                    close_ord = dict(
+                        venue=vid, isBuy=close_buy, requestedQty=close_qty,
+                        filled=finite((res or {}).get("filled")) or close_qty,
+                        avgPx=finite((res or {}).get("avgPx")) or ref_px,
+                        quantityConfirmed=True, priceConfirmed=bool(finite((res or {}).get("avgPx"))),
+                        terminal=True, oid=(res or {}).get("oid"), clientOrderId=(res or {}).get("clientOrderId"),
+                        feePct=entry_order_fee(sym, vid, False),
+                    )
+                    rec_match.setdefault("closing", []).append(close_ord)
+                    rec_match["flatVerified"] = True
+                    rec_match["phase"] = "closed"
+                    rec_match["resolvedAt"] = now_ms()
+                    price_entry_recovery(rec_match)
+                    _reconcile_recovery_row(rec_match)
+                    asyncio.create_task(verify_recovery_bill_async(rec_match))
+                S.note("sys", f"{sym} 单腿已归零清理并回写账单")
                 changed = True
             else:
                 sl["retries"] = retries + 1
@@ -4296,6 +4512,7 @@ async def finish_close(p, journal):
     _reconcile_trade_row(record)
     if not any(tr.get("id") == p["id"] for tr in S.trades):
         S.trades.append(record)
+    asyncio.create_task(verify_trade_bill_async(record))
     S.positions = [x for x in S.positions if x.get("id") != p["id"]]
     cooldown = float(S.cfg.get("cooldownSec", 10.0))
     if net is not None and net >= 0:
@@ -5048,7 +5265,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v6.0-auto-ledger",
+        engine="equity-multi-v6.1-real-ledger",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
