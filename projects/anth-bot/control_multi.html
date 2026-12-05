@@ -194,6 +194,10 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#1f6feb;cursor:pointer}
           <label for="q_makerWaitSec" style="color:#d2a8ff">埋伏等待 (秒)</label>
           <input id="q_makerWaitSec" type="number" step="0.5" min="0.8" max="10" placeholder="5.5" style="border-color:#5b3b96">
         </div>
+        <div class="field">
+          <label for="q_entrySlices" style="color:#38bdf8">冰山开仓分批 (批)</label>
+          <input id="q_entrySlices" type="number" step="1" min="1" max="5" placeholder="3" style="border-color:#0284c7">
+        </div>
       </div>
       <div class="calc-box">
         <div>
@@ -373,7 +377,7 @@ function updPreview(){
     ? `ℹ️ 单笔保证金 ${m}U 高于最低交易所 ${mu}% 上限 (${capU.toFixed(1)}U)，开仓时将自动按上限缩放保护`
     : "";
 }
-["q_openBp","q_maxOpenBp","q_margin","q_lev","q_maxConcurrent","q_maxUtilPct","q_makerOpenBp","q_makerMinNetBp","q_makerWaitSec"].forEach(id => $(id).addEventListener("input", updPreview));
+["q_openBp","q_maxOpenBp","q_margin","q_lev","q_maxConcurrent","q_maxUtilPct","q_makerOpenBp","q_makerMinNetBp","q_makerWaitSec","q_entrySlices"].forEach(id => $(id).addEventListener("input", updPreview));
 
 function drawChart(series, openBp, medMin){
   const cv = $("ch"), ctx = cv.getContext("2d");
@@ -731,6 +735,7 @@ function draw(d){
     $("q_makerOpenBp").value = c.makerOpenBp ?? 14;
     $("q_makerMinNetBp").value = c.makerMinNetBp ?? 7;
     $("q_makerWaitSec").value = c.makerWaitSec ?? 2.2;
+    $("q_entrySlices").value = c.entrySlices ?? 3;
     $("q_dualTrack").checked = Number(c.dualTrack ?? 0) >= 0.5;
     $("q_hlAloFirst").checked = Number(c.hlAloFirst ?? 1) >= 0.5;
     $("q_weekendPause").checked = Number(c.weekendPause ?? 1) >= 0.5;
@@ -877,10 +882,11 @@ $("save").onclick = async () => {
   const mc = Math.max(1, Math.min(8, Math.round(Number($("q_maxConcurrent").value)||3)));
   const mu = Math.max(15, Math.min(85, Number($("q_maxUtilPct").value)||65));
   const mob2 = Number($("q_makerOpenBp").value), mnet = Number($("q_makerMinNetBp").value), mwait = Number($("q_makerWaitSec").value);
+  const esl = Math.max(1, Math.min(5, Math.round(Number($("q_entrySlices").value)||3)));
   if (!isFinite(m) || m <= 0 || !isFinite(ob) || ob < 0 || !isFinite(mob) || mob <= ob || !isFinite(mob2) || mob2 < 4 || !isFinite(mnet) || mnet < 0 || !isFinite(mwait) || mwait < 0.6){
     $("cmsg").textContent="参数无效（风控上限必须大于开仓阈值，双轨挂单阈值≥4bp）"; $("cmsg").className="s neg"; return;
   }
-  const body = {openBp: ob, maxOpenBp: mob, margin: m, lev: lv, maxConcurrent: mc, maxUtilPct: mu, maxNotional: Number((m * lv).toFixed(2)), makerOpenBp: mob2, makerMinNetBp: mnet, makerWaitSec: mwait, dualTrack: $("q_dualTrack").checked ? 1 : 0, hlAloFirst: $("q_hlAloFirst").checked ? 1 : 0, weekendPause: $("q_weekendPause").checked ? 1 : 0};
+  const body = {openBp: ob, maxOpenBp: mob, margin: m, lev: lv, maxConcurrent: mc, maxUtilPct: mu, maxNotional: Number((m * lv).toFixed(2)), makerOpenBp: mob2, makerMinNetBp: mnet, makerWaitSec: mwait, entrySlices: esl, dualTrack: $("q_dualTrack").checked ? 1 : 0, hlAloFirst: $("q_hlAloFirst").checked ? 1 : 0, weekendPause: $("q_weekendPause").checked ? 1 : 0};
   ADV_META.forEach(([k])=>{ const el = $("a_"+k); if(el && el.value!=="") body[k] = Number(el.value); });
   try{
     const r = await api("/api/cfg", body);

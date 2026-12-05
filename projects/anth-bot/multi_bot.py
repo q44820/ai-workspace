@@ -230,6 +230,7 @@ DEF_CFG = dict(
     makerOpenBp=12.0,
     makerMinNetBp=3.5,
     makerWaitSec=5.5,
+    entrySlices=3.0,
     weekendPause=1.0,
     enabledSymbols=list(CORE_BLUECHIP_SYMS),
     knownSymbols=list(SYM_ORDER),
@@ -4120,11 +4121,24 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     marg_a = float(ev2["margA"])
     marg_b = float(ev2["margB"])
     mid_px = (ref_a + ref_b) / 2.0
-    qty, min_q, q_dec = V.calc_qty(sym, va, vb, N, mid_px)
-    if qty < min_q:
-        S.note("sys", f"{sym} 计算数量 {qty} < 最小量 {min_q:.4f}，跳过")
+    total_qty, min_q, q_dec = V.calc_qty(sym, va, vb, N, mid_px)
+    if total_qty < min_q:
+        S.note("sys", f"{sym} 计算数量 {total_qty} < 最小量 {min_q:.4f}，跳过")
         mark_pair_backoff(sym, pk, "precheck", "数量过小")
         return
+    # v6.2 Iceberg Probe Slicing: split target notional into 3 slices (1/3 probe first to slash single-leg risk by 67%)
+    want_slices = max(1, min(5, int(round(float(S.cfg.get("entrySlices", 3.0))))))
+    slices = want_slices
+    slice_N = N / slices
+    qty, _, _ = V.calc_qty(sym, va, vb, slice_N, mid_px)
+    while slices > 1 and (slice_N < 25.0 or qty < min_q):
+        slices -= 1
+        slice_N = N / slices
+        qty, _, _ = V.calc_qty(sym, va, vb, slice_N, mid_px)
+    if qty < min_q:
+        qty = total_qty
+        slices = 1
+        slice_N = float(N)
 
     if first_vid == va:
         leg1, buy1, ref1, marg1, pre1 = va, buy_a, ref_a, marg_a, pa0
@@ -4309,9 +4323,90 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     S.note(
         "fill",
         f"{tr_tag} 开仓成功 [{sym}] ({len(S.positions)}/{max_concurrent()}仓) {va}@{px_a:.3f} / {vb}@{px_b:.3f} | "
-        f"信号 {ev2['spr']:+.1f}bp → 实成 {in_spr:+.1f}bp (滑点 {in_slip:+.1f}bp | 首腿{leg1_ms:.0f}ms/对冲{hedge_ms:.0f}ms | {new_pos['N']:.0f}U) | {pos_note}",
+        f"信号 {ev2['spr']:+.1f}bp → 实成 {in_spr:+.1f}bp (滑点 {in_slip:+.1f}bp | 首腿{leg1_ms:.0f}ms/对冲{hedge_ms:.0f}ms | {new_pos['N']:.0f}U | 批1/{slices}) | {pos_note}",
     )
     S.save()
+
+    # v6.2 Fast Iceberg Follow-up Slices (Slices 2..N within 1000ms budget, zero-sleep pipeline!)
+    if slices > 1:
+        t_ice = time.perf_counter()
+        slices_done = 1
+        for s_idx in range(2, slices + 1):
+            elapsed_ms = (time.perf_counter() - t_ice) * 1000.0
+            if elapsed_ms >= 1000.0:
+                S.note("sys", f"🧊{sym} 冰山切片达到1000ms预算 ({elapsed_ms:.0f}ms)，保留已建安全仓位 ({slices_done}/{slices}批 · {new_pos['N']:.0f}U)")
+                break
+            ev_s = eval_sym_pair(sym, va, vb, now_ms(), slice_N, strict_age_ms=EXEC_FRESH_MS)
+            if (not ev_s or ev_s["dir"] != dir_ or not ev_s["depOk"] or ev_s["boundBlocked"]
+                    or float(ev_s["netDev"]) < req_net or max(abs(ev_s["midSpr"]), abs(ev_s["dev"])) > max_ob):
+                S.note("sys", f"🧊{sym} 第{s_idx}/{slices}批价差已收窄，停止续打，保留已建安全仓位 ({slices_done}/{slices}批 · {new_pos['N']:.0f}U)")
+                break
+            if not is_maker_track and float(ev_s["dev"]) < req_ob:
+                S.note("sys", f"🧊{sym} 第{s_idx}/{slices}批偏离回落，停止续打 ({slices_done}/{slices}批 · {new_pos['N']:.0f}U)")
+                break
+            s_ref_a, s_ref_b = float(ev_s["vwapA"]), float(ev_s["vwapB"])
+            s_marg_a, s_marg_b = float(ev_s["margA"]), float(ev_s["margB"])
+            s_mid = (s_ref_a + s_ref_b) / 2.0
+            s_qty, s_min_q, s_q_dec = V.calc_qty(sym, va, vb, slice_N, s_mid)
+            if s_qty < s_min_q:
+                break
+            s_ref1, s_marg1 = (s_ref_a, s_marg_a) if leg1 == va else (s_ref_b, s_marg_b)
+            s_ref2, s_marg2 = (s_ref_b, s_marg_b) if leg2 == vb else (s_ref_a, s_marg_a)
+            s_limits = entry_price_limits(buy1, s_marg1, s_marg2, s_ref2, hedge_tick,
+                                          req_net + float(ev_s["feeBp"]), base_slip)
+            if s_limits is None:
+                break
+            s_l1_lim, s_l2_lim = s_limits
+            cur_a = new_pos["qty"] if dir_ == "L" else -new_pos["qty"]
+            cur_b = -cur_a
+            s_pre1 = cur_a if leg1 == va else cur_b
+            s_pre2 = cur_b if leg2 == vb else cur_a
+            try:
+                sr1 = await V.order(sym, leg1, s_qty, buy1, s_ref1, 0.0, False, pre_pos=s_pre1, entry_limit=s_l1_lim)
+            except Exception as err:
+                S.note("sys", f"🧊{sym} 第{s_idx}批首腿异常({type(err).__name__})，停止续打，保留已建仓位")
+                break
+            sf1 = finite((sr1 or {}).get("filled"))
+            s_px1 = finite((sr1 or {}).get("avgPx"))
+            sq_cap = min(s_q_dec, 4)
+            s_hq = round(sf1, sq_cap) if sf1 else 0.0
+            if not (sr1 or {}).get("ok") or not sf1 or sf1 <= 0 or s_hq <= 0 or not s_px1 or s_px1 <= 0:
+                S.note("sys", f"🧊{sym} 第{s_idx}批首腿未成交，停止续打，保留已建仓位 ({slices_done}/{slices}批)")
+                break
+            s_l2_bid, s_l2_ask, _ = B.top(sym, leg2)
+            s_ref2_now = (s_l2_ask if buy2 else s_l2_bid) or s_ref2
+            try:
+                sr2 = await V.order(sym, leg2, s_hq, buy2, s_ref2_now, 0.0, False, pre_pos=s_pre2, entry_limit=s_l2_lim)
+            except Exception as err:
+                sr2 = {"ok": False, "filled": 0.0, "reason": str(err)}
+            sf2 = finite((sr2 or {}).get("filled")) or 0.0
+            s_px2 = finite((sr2 or {}).get("avgPx"))
+            s_dust = max(10 ** (-min(s_q_dec, 3)), 0.002)
+            if not (sr2 or {}).get("ok") or sf2 <= 0 or abs(sf2 - s_hq) > s_dust or not s_px2 or s_px2 <= 0:
+                # Only the small unhedged 1/3 slice goes to Single-Leg TP/SL guard; Slice 1 remains safely hedged!
+                rem_sl = sf1 if buy1 else -sf1
+                await _handoff_single_leg(sym, va, vb, leg1, rem_sl,
+                                          {"id": f"{sym}-sl{s_idx}-{now_ms()}", "opening": [{"venue": leg1, "avgPx": s_px1}]},
+                                          f"冰山第{s_idx}批对冲未成交")
+                S.note("err", f"🧊{sym} 第{s_idx}批对冲未成交，仅将本批小单腿({s_hq})移交止盈止损守护，已建仓位不受影响")
+                break
+            # Merge successful slice into new_pos with weighted averages
+            s_px_a = float(s_px1) if leg1 == va else float(s_px2)
+            s_px_b = float(s_px2) if leg2 == vb else float(s_px1)
+            old_q = float(new_pos["qty"])
+            tot_q = round(old_q + s_hq, q_cap)
+            new_pos["pxA"] = (float(new_pos["pxA"]) * old_q + s_px_a * s_hq) / tot_q
+            new_pos["pxB"] = (float(new_pos["pxB"]) * old_q + s_px_b * s_hq) / tot_q
+            new_pos["qty"] = tot_q
+            new_pos["N"] = round(tot_q * ((new_pos["pxA"] + new_pos["pxB"]) / 2.0), 2)
+            new_pos["inS"] = (new_pos["pxA"] / new_pos["pxB"] - 1.0) * 1e4
+            s_fee_u = s_hq * (s_px1 * venue_fee_pct(leg1, sym) + s_px2 * venue_fee_pct(leg2, sym)) / 100.0
+            new_pos["entryFeesEstimateU"] = float(new_pos.get("entryFeesEstimateU") or 0.0) + s_fee_u
+            slices_done += 1
+            ice_ms = (time.perf_counter() - t_ice) * 1000.0
+            new_pos["openMs"] = round(tot_ms + ice_ms, 1)
+            S.note("fill", f"🧊{sym} 冰山第{s_idx}/{slices}批极速补齐 ({ice_ms:.0f}ms) | 合并 {tot_q} (~{new_pos['N']:.0f}U) 均价 {va}@{new_pos['pxA']:.3f}/{vb}@{new_pos['pxB']:.3f}")
+            S.save()
     # Immediately refresh involved wallets so next concurrent slot sees exact remaining available margin!
     try:
         await V.read_pos_pair(sym, va, vb)
@@ -5265,7 +5360,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v6.1-real-ledger",
+        engine="equity-multi-v6.2-iceberg-3slice",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
