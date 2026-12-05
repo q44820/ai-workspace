@@ -94,6 +94,14 @@ ASTER_WS = ENV("ASTER_WS", "wss://fstream.asterdex.com").rstrip("/")
 ASTER_PRIV = ENV("ASTER_PRIVATE_KEY", "").strip()
 ASTER_GIVEN_ADDR = ENV("ASTER_GIVEN_ADDR", "").strip()
 
+EDGEX_BASE = ENV("EDGEX_BASE_URL", "https://edgex-prod-v2.edgex.exchange").rstrip("/")
+EDGEX_ASSET_BASE = ENV("EDGEX_ASSET_BASE_URL", "https://spot.edgex.exchange").rstrip("/")
+EDGEX_ACCOUNT_ID = int(ENV("EDGEX_ACCOUNT_ID", "0") or 0)
+EDGEX_PRIVATE_KEY = ENV("EDGEX_PRIVATE_KEY", "").strip()
+EDGEX_API_KEY = ENV("EDGEX_API_KEY", "").strip()
+EDGEX_SECRET = ENV("EDGEX_SECRET", "").strip()
+EDGEX_PASSPHRASE = ENV("EDGEX_PASSPHRASE", "").strip()
+
 STATE_F = Path(ENV("MULTI_STATE_FILE", str(HERE / "state_multi.json")))
 CONTROL_HTML = Path(ENV("MULTI_CONTROL_HTML", str(HERE / "control_multi.html")))
 TICK_SEC = 0.08
@@ -107,26 +115,26 @@ EQUITY_MAX_AGE_MS = 25000
 BOOK_WAKE = asyncio.Event()
 
 SYMBOLS = [
-    dict(sym="QQQ",   label="QQQ",   arcus="QQQ-USD",   arcus_id=24, xyz=None,        io=None, lt_id=129,   aster="QQQUSDT"),
-    dict(sym="SPY",   label="SPY",   arcus="SPY-USD",   arcus_id=23, xyz=None,        io=None, lt_id=128,   aster="SPYUSDT"),
-    dict(sym="NVDA",  label="NVDA",  arcus="NVDA-USD",  arcus_id=28, xyz="xyz:NVDA",  io=None, lt_id=110,   aster="NVDAUSDT"),
-    dict(sym="SNDK",  label="SNDK",  arcus="SNDK-USD",  arcus_id=33, xyz="xyz:SNDK",  io=None, lt_id=11649, aster="SNDKUSDT"),
-    dict(sym="AAPL",  label="AAPL",  arcus="AAPL-USD",  arcus_id=30, xyz="xyz:AAPL",  io=None, lt_id=113,   aster="AAPLUSDT"),
-    dict(sym="MSFT",  label="MSFT",  arcus="MSFT-USD",  arcus_id=32, xyz="xyz:MSFT",  io=None, lt_id=115,   aster="MSFTUSDT"),
-    dict(sym="GOOGL", label="GOOGL", arcus="GOOGL-USD", arcus_id=14, xyz="xyz:GOOGL", io=None, lt_id=116,   aster="GOOGLUSDT"),
-    dict(sym="AMZN",  label="AMZN",  arcus="AMZN-USD",  arcus_id=31, xyz="xyz:AMZN",  io=None, lt_id=114,   aster="AMZNUSDT"),
-    dict(sym="META",  label="META",  arcus="META-USD",  arcus_id=15, xyz="xyz:META",  io=None, lt_id=117,   aster="METAUSDT"),
-    dict(sym="TSLA",  label="TSLA",  arcus="TSLA-USD",  arcus_id=29, xyz="xyz:TSLA",  io=None, lt_id=112,   aster="TSLAUSDT"),
-    dict(sym="ORCL",  label="ORCL",  arcus="ORCL-USD",  arcus_id=37, xyz="xyz:ORCL",  io=None, lt_id=165,   aster="ORCLUSDT"),
-    dict(sym="ANT",   label="ANT",   arcus="ANT-USD",   arcus_id=88, xyz="xyz:ANT",   io=None, lt_id=10902, aster="ANTUSDT"),
-    dict(sym="MU",    label="MU",    arcus="MU-USD",    arcus_id=16, xyz="xyz:MU",    io=None, lt_id=164,   aster="MUUSDT"),
-    dict(sym="AMD",   label="AMD",   arcus="AMD-USD",   arcus_id=9,  xyz="xyz:AMD",   io=None, lt_id=138,   aster="AMDUSDT"),
-    dict(sym="MSTR",  label="MSTR",  arcus="MSTR-USD",  arcus_id=47, xyz="xyz:MSTR",  io=None, lt_id=122,   aster="MSTRUSDT"),
-    dict(sym="CRCL",  label="CRCL",  arcus="CRCL-USD",  arcus_id=19, xyz="xyz:CRCL",  io=None, lt_id=121,   aster="CRCLUSDT"),
-    dict(sym="SPCX",  label="SPCX",  arcus="SPCX-USD",  arcus_id=38, xyz="xyz:SPCX",  io=None, lt_id=194,   aster="SPCXUSDT"),
-    dict(sym="SKHY",  label="SKHY",  arcus="SKHY-USD",  arcus_id=44, xyz="xyz:SKHY",  io=None, lt_id=216,   aster="SKHYUSDT"),
-    dict(sym="HOOD",  label="HOOD",  arcus="HOOD-USD",  arcus_id=18, xyz="xyz:HOOD",  io=None, lt_id=108,   aster="HOODUSDT"),
-    dict(sym="NBIS",  label="NBIS",  arcus="NBIS-USD",  arcus_id=46, xyz="xyz:NBIS",  io=None, lt_id=189,   aster="NBISUSDT"),
+    dict(sym="QQQ",   label="QQQ",   arcus="QQQ-USD",   arcus_id=24, xyz=None,        io=None, lt_id=129,   aster="QQQUSDT",  edgex="QQQUSDC"),
+    dict(sym="SPY",   label="SPY",   arcus="SPY-USD",   arcus_id=23, xyz=None,        io=None, lt_id=128,   aster="SPYUSDT",  edgex="SPYUSDC"),
+    dict(sym="NVDA",  label="NVDA",  arcus="NVDA-USD",  arcus_id=28, xyz="xyz:NVDA",  io=None, lt_id=110,   aster="NVDAUSDT", edgex="NVDAUSDC"),
+    dict(sym="SNDK",  label="SNDK",  arcus="SNDK-USD",  arcus_id=33, xyz="xyz:SNDK",  io=None, lt_id=11649, aster="SNDKUSDT", edgex="SNDKUSDC"),
+    dict(sym="AAPL",  label="AAPL",  arcus="AAPL-USD",  arcus_id=30, xyz="xyz:AAPL",  io=None, lt_id=113,   aster="AAPLUSDT", edgex="AAPLUSDC"),
+    dict(sym="MSFT",  label="MSFT",  arcus="MSFT-USD",  arcus_id=32, xyz="xyz:MSFT",  io=None, lt_id=115,   aster="MSFTUSDT", edgex="MSFTUSDC"),
+    dict(sym="GOOGL", label="GOOGL", arcus="GOOGL-USD", arcus_id=14, xyz="xyz:GOOGL", io=None, lt_id=116,   aster="GOOGLUSDT",edgex="GOOGLUSDC"),
+    dict(sym="AMZN",  label="AMZN",  arcus="AMZN-USD",  arcus_id=31, xyz="xyz:AMZN",  io=None, lt_id=114,   aster="AMZNUSDT", edgex="AMZNUSDC"),
+    dict(sym="META",  label="META",  arcus="META-USD",  arcus_id=15, xyz="xyz:META",  io=None, lt_id=117,   aster="METAUSDT", edgex="METAUSDC"),
+    dict(sym="TSLA",  label="TSLA",  arcus="TSLA-USD",  arcus_id=29, xyz="xyz:TSLA",  io=None, lt_id=112,   aster="TSLAUSDT", edgex="TSLAUSDC"),
+    dict(sym="ORCL",  label="ORCL",  arcus="ORCL-USD",  arcus_id=37, xyz="xyz:ORCL",  io=None, lt_id=165,   aster="ORCLUSDT", edgex="ORCLUSDC"),
+    dict(sym="ANT",   label="ANT",   arcus="ANT-USD",   arcus_id=88, xyz="xyz:ANT",   io=None, lt_id=10902, aster="ANTUSDT",  edgex="ANTUSDC"),
+    dict(sym="MU",    label="MU",    arcus="MU-USD",    arcus_id=16, xyz="xyz:MU",    io=None, lt_id=164,   aster="MUUSDT",   edgex="MUUSDC"),
+    dict(sym="AMD",   label="AMD",   arcus="AMD-USD",   arcus_id=9,  xyz="xyz:AMD",   io=None, lt_id=138,   aster="AMDUSDT",  edgex="AMDUSDC"),
+    dict(sym="MSTR",  label="MSTR",  arcus="MSTR-USD",  arcus_id=47, xyz="xyz:MSTR",  io=None, lt_id=122,   aster="MSTRUSDT", edgex="MSTRUSDC"),
+    dict(sym="CRCL",  label="CRCL",  arcus="CRCL-USD",  arcus_id=19, xyz="xyz:CRCL",  io=None, lt_id=121,   aster="CRCLUSDT", edgex="CRCLUSDC"),
+    dict(sym="SPCX",  label="SPCX",  arcus="SPCX-USD",  arcus_id=38, xyz="xyz:SPCX",  io=None, lt_id=194,   aster="SPCXUSDT", edgex="SPCXUSDC"),
+    dict(sym="SKHY",  label="SKHY",  arcus="SKHY-USD",  arcus_id=44, xyz="xyz:SKHY",  io=None, lt_id=216,   aster="SKHYUSDT", edgex=None),
+    dict(sym="HOOD",  label="HOOD",  arcus="HOOD-USD",  arcus_id=18, xyz="xyz:HOOD",  io=None, lt_id=108,   aster="HOODUSDT", edgex="HOODUSDC"),
+    dict(sym="NBIS",  label="NBIS",  arcus="NBIS-USD",  arcus_id=46, xyz="xyz:NBIS",  io=None, lt_id=189,   aster="NBISUSDT", edgex=None),
 ]
 
 SYM_MAP = {s["sym"]: s for s in SYMBOLS}
@@ -142,14 +150,14 @@ for _s in SYMBOLS:
 LT_ID_TO_BASE = {s["lt_id"]: s["sym"] for s in SYMBOLS if s.get("lt_id") is not None}
 ASTER_SYM_TO_BASE = {s["aster"]: s["sym"] for s in SYMBOLS if s.get("aster")}
 
-ALL_VENUES = ("arcus", "xyz", "io", "lt", "aster")
-ACTIVE_TRADE_VENUES = ("arcus", "xyz", "lt", "aster")
-WALLETS = ("arcus", "hl", "lt", "aster")
-ACTIVE_WALLETS = ("arcus", "hl", "lt", "aster")
+ALL_VENUES = ("arcus", "xyz", "io", "lt", "aster", "edgex")
+ACTIVE_TRADE_VENUES = ("arcus", "xyz", "lt", "aster", "edgex")
+WALLETS = ("arcus", "hl", "lt", "aster", "edgex")
+ACTIVE_WALLETS = ("arcus", "hl", "lt", "aster", "edgex")
 ETF_HALF_SYMS = frozenset(("QQQ", "SPY"))
 CORE_BLUECHIP_SYMS = ["QQQ", "SPY", "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA"]
-VENUE_SHORT = {"arcus": "Arcus", "xyz": "HL-xyz", "io": "HL-io", "lt": "Lighter", "aster": "Aster"}
-WALLET_LABELS = {"arcus": "Arcus", "hl": "Hyperliquid (xyz)", "lt": "Lighter", "aster": "Aster"}
+VENUE_SHORT = {"arcus": "Arcus", "xyz": "HL-xyz", "io": "HL-io", "lt": "Lighter", "aster": "Aster", "edgex": "EdgeX"}
+WALLET_LABELS = {"arcus": "Arcus", "hl": "Hyperliquid (xyz)", "lt": "Lighter", "aster": "Aster", "edgex": "EdgeX"}
 
 
 def sym_bp_scale(sym: str) -> float:
@@ -169,6 +177,8 @@ def sym_venues(sym: str):
         out.append("lt")
     if meta.get("aster"):
         out.append("aster")
+    if meta.get("edgex"):
+        out.append("edgex")
     return out
 
 
@@ -203,6 +213,7 @@ DEF_CFG = dict(
     feeIo=0.009,
     feeLt=0.0,
     feeAster=0.0125,
+    feeEdgex=0.0441,
     slipCapBp=8.0,
     cooldownSec=8.0,
     confirmSec=0.0,
@@ -550,8 +561,8 @@ class MultiBooks:
         self.lt_a = {s: {} for s in SYM_ORDER}
         self.lt_t = {s: 0 for s in SYM_ORDER}
         self.fund = {s: {} for s in SYM_ORDER}
-        self.ws_conn = {"arcus": False, "hl": False, "lt": False, "aster": False}
-        self.ws_msg_t = {"arcus": 0, "hl": 0, "lt": 0, "aster": 0}
+        self.ws_conn = {"arcus": False, "hl": False, "lt": False, "aster": False, "edgex": False}
+        self.ws_msg_t = {"arcus": 0, "hl": 0, "lt": 0, "aster": 0, "edgex": 0}
 
     def get(self, sym: str, vid: str):
         if vid == "lt":
@@ -639,6 +650,7 @@ WAL = {
     "hl":    dict(equity=None, avail=None, keyOk=False, t=0, pos={}),
     "lt":    dict(equity=None, avail=None, keyOk=False, t=0, pos={}),
     "aster": dict(equity=None, avail=None, keyOk=False, t=0, pos={}),
+    "edgex": dict(equity=None, avail=None, keyOk=False, t=0, pos={}),
 }
 
 
@@ -654,6 +666,8 @@ def cached_pos(sym: str, vid: str) -> float:
         return float((WAL["hl"]["pos"].get((sym, vid)) or {}).get("qty") or 0.0)
     if vid == "aster":
         return float((WAL["aster"]["pos"].get(sym) or {}).get("qty") or 0.0)
+    if vid == "edgex":
+        return float((WAL["edgex"]["pos"].get(sym) or {}).get("qty") or 0.0)
     return float((WAL["lt"]["pos"].get(sym) or {}).get("qty") or 0.0)
 
 
@@ -897,6 +911,9 @@ class MultiClients:
         self.hl_spec = {}
         self.lt_spec = {}
         self.aster_spec = {}
+        self.edgex = None
+        self.edgex_spec = {}
+        self.edgex_cid_to_sym = {}
         self.aster_signer = ""
         self.aster_dual_side = False
         self._aster_last_s = 0
@@ -1130,9 +1147,48 @@ class MultiClients:
             else:
                 raise RuntimeError("Missing ASTER_PRIVATE_KEY")
 
+            if EDGEX_ACCOUNT_ID and EDGEX_PRIVATE_KEY and EDGEX_API_KEY and EDGEX_SECRET and EDGEX_PASSPHRASE:
+                try:
+                    from edgex_sdk import Client as EdgeXClient
+                    self.edgex = EdgeXClient(
+                        base_url=EDGEX_BASE,
+                        asset_base_url=EDGEX_ASSET_BASE,
+                        account_id=EDGEX_ACCOUNT_ID,
+                        trading_private_key=EDGEX_PRIVATE_KEY,
+                        api_key=EDGEX_API_KEY,
+                        api_passphrase=EDGEX_PASSPHRASE,
+                        api_secret=EDGEX_SECRET,
+                    )
+                    meta_res = await self.edgex.get_metadata()
+                    clist = ((meta_res or {}).get("data") or {}).get("contractList") or []
+                    name_to_sym = {m["edgex"]: m["sym"] for m in SYMBOLS if m.get("edgex")}
+                    for c in clist:
+                        cname = str(c.get("contractName") or "")
+                        sym_e = name_to_sym.get(cname)
+                        if not sym_e:
+                            continue
+                        cid = str(c.get("contractId") or "")
+                        step_s = str(c.get("stepSize") or "0.01")
+                        tick_s = str(c.get("tickSize") or "0.01")
+                        sz_dec = len(step_s.split(".")[1].rstrip("0")) if "." in step_s else 0
+                        self.edgex_spec[sym_e] = dict(
+                            contract_id=cid, name=cname, tick=tick_s, step=step_s, sz_dec=sz_dec,
+                            min_qty=float(c.get("minOrderSize") or 0.01),
+                            taker_pct=float(c.get("defaultTakerFeeRate") or 0.000441) * 100.0,
+                            maker_pct=float(c.get("defaultMakerFeeRate") or 0.000392) * 100.0,
+                        )
+                        self.edgex_cid_to_sym[cid] = sym_e
+                    WAL["edgex"]["keyOk"] = True
+                    log.info("EdgeX V2 client ready (specs=%d)", len(self.edgex_spec))
+                except Exception as ee:
+                    log.warning("EdgeX V2 init failed: %s", ee)
+                    WAL["edgex"]["keyOk"] = False
+            else:
+                WAL["edgex"]["keyOk"] = False
+
             await self.reconcile_startup()
             self.ready = True
-            S.note("sys", f"多标的 v5.0 三所零费埋伏引擎就绪（{len(enabled_set())}/{len(SYM_ORDER)} 币 | Aster+Arcus+Lighter 专跑 · HL已禁用下单）")
+            S.note("sys", f"多标的 v7.0 五所引擎就绪（{len(enabled_set())}/{len(SYM_ORDER)} 币 | Arcus+HL-xyz+Lighter+Aster+EdgeX）")
         except Exception as e:
             self.ready = False
             self.err = str(e)
@@ -1229,6 +1285,11 @@ class MultiClients:
                 decs.append(int(sp.get("sz_dec", 2)))
                 mins.append(float(sp.get("min_qty", 0.01)))
                 mins.append(float(sp.get("min_notional", 5.0)) / max(mid_px, 1e-6))
+            elif vid == "edgex":
+                sp = self.edgex_spec.get(sym) or {}
+                decs.append(int(sp.get("sz_dec", 2)))
+                mins.append(float(sp.get("min_qty", 0.01)))
+                mins.append(10.0 / max(mid_px, 1e-6))
         q_dec = min(max(0, min(decs)), 4)
         step = 10.0 ** (-q_dec)
         qty = math.floor((notional / mid_px) / step) * step
@@ -1278,6 +1339,18 @@ class MultiClients:
                         al = sorted(((float(p), float(q)) for p, q in (d.get("asks") or [])[:12] if float(q) > 0), key=lambda x: x[0])
                         if bl and al and bl[0][0] <= al[0][0]:
                             B.books[sym]["aster"] = dict(bids=bl, asks=al, t=now_ms())
+            elif vid == "edgex" and self.edgex is not None:
+                sp = self.edgex_spec.get(sym)
+                if sp:
+                    d = await self.edgex.quote.get_order_book_depth(sp["contract_id"], limit=15)
+                    rows = (d or {}).get("data") or []
+                    bk = rows[0] if isinstance(rows, list) and rows else (rows if isinstance(rows, dict) else {})
+                    bl = sorted(((float(x["price"]), float(x["size"])) for x in (bk.get("bids") or [])[:12] if float(x.get("size") or 0) > 0), key=lambda x: x[0], reverse=True)
+                    al = sorted(((float(x["price"]), float(x["size"])) for x in (bk.get("asks") or [])[:12] if float(x.get("size") or 0) > 0), key=lambda x: x[0])
+                    if bl and al and bl[0][0] <= al[0][0]:
+                        B.books[sym]["edgex"] = dict(bids=bl, asks=al, t=now_ms())
+                        B.ws_conn["edgex"] = True
+                        B.ws_msg_t["edgex"] = now_ms()
         except Exception as e:
             log.warning("refresh_one_book %s/%s: %s", sym, vid, e)
 
@@ -1528,9 +1601,54 @@ class MultiClients:
             pos_map[sym] = dict(qty=sz, entry=ent, liq=liq)
         return eq, av, pos_map
 
+    async def read_edgex(self):
+        return await self._read_wallet("edgex", self._fetch_edgex_account)
+
+    async def _fetch_edgex_account(self):
+        if self.edgex is None:
+            return None, None, {}
+        res_a, res_p = await asyncio.gather(
+            self.edgex.account.get_account_asset(),
+            self.edgex.account.get_account_positions(),
+        )
+        if not isinstance(res_a, dict) or res_a.get("code") != "SUCCESS":
+            raise RuntimeError(f"EdgeX asset read failed: {str(res_a)[:120]}")
+        da = res_a.get("data") or {}
+        eq = av = None
+        for c in (da.get("collateralAssetModelList") or da.get("collateralList") or []):
+            if str(c.get("coinId") or "") in ("1000", "USDC", "") or eq is None:
+                eq_c = finite(c.get("totalEquity"))
+                av_c = finite(c.get("availableAmount") or c.get("availableBalance"))
+                if eq_c is not None:
+                    eq = eq_c
+                if av_c is not None:
+                    av = av_c
+        if eq is None:
+            eq = finite((da.get("account") or {}).get("totalEquity") or da.get("totalEquity"))
+        if av is None:
+            av = finite((da.get("account") or {}).get("availableBalance") or da.get("availableBalance")) or eq
+        pos_map = {}
+        plist = ((res_p or {}).get("data") or {}).get("positionList") or []
+        for row in plist:
+            cid = str(row.get("contractId") or "")
+            sym = self.edgex_cid_to_sym.get(cid)
+            if not sym:
+                continue
+            sz = finite(row.get("openSize") or row.get("size") or row.get("positionSize")) or 0.0
+            if abs(sz) < 1e-9:
+                continue
+            side_s = str(row.get("side") or "").upper()
+            if side_s == "SHORT" and sz > 0:
+                sz = -sz
+            ent = finite(row.get("avgEntryPrice") or row.get("openValue"))
+            if ent and row.get("avgEntryPrice") is None and abs(sz) > 0:
+                ent = abs(ent / sz)
+            pos_map[sym] = dict(qty=sz, entry=ent, liq=finite(row.get("liquidatePrice")))
+        return eq, av, pos_map
+
     async def read_all_accounts(self):
         return await asyncio.gather(
-            self.read_arcus(), self.read_hl(), self.read_lt(), self.read_aster(), return_exceptions=True
+            self.read_arcus(), self.read_hl(), self.read_lt(), self.read_aster(), self.read_edgex(), return_exceptions=True
         )
 
     async def read_pos_pair(self, sym: str, va: str, vb: str):
@@ -1544,6 +1662,8 @@ class MultiClients:
             tasks.append(self.read_lt())
         if "aster" in wallets:
             tasks.append(self.read_aster())
+        if "edgex" in wallets:
+            tasks.append(self.read_edgex())
         await asyncio.gather(*tasks)
         if not all(wallet_snapshot_fresh(w) for w in wallets):
             raise RuntimeError("交易所持仓快照不可用")
@@ -1778,6 +1898,21 @@ class MultiClients:
                     quote = finite(row.filled_quote_amount) or 0.0
                     if filled > 0 and quote > 0:
                         return dict(source="exchange_api", filled=filled, avgPx=quote / filled, feeUsd=0.0)
+            if vid == "edgex" and oid and self.edgex is not None:
+                from edgex_sdk.order.types import OrderFillTransactionParams
+                res = await self.edgex.get_order_fill_transactions(OrderFillTransactionParams(filter_order_id_list=[oid]))
+                rows = ((res or {}).get("data") or {}).get("dataList") or []
+                tot_q = tot_not = tot_fee = 0.0
+                for row in rows:
+                    q = finite(row.get("fillSize")) or 0.0
+                    px = finite(row.get("fillPrice")) or 0.0
+                    if q > 0 and px > 0:
+                        tot_q += q
+                        tot_not += q * px
+                    fee = finite(row.get("fillFee")) or 0.0
+                    tot_fee += abs(fee)
+                if tot_q > 0:
+                    return dict(source="exchange_api", filled=tot_q, avgPx=tot_not / tot_q, feeUsd=round(tot_fee, 8))
         except Exception:
             return None
         return None
@@ -2451,12 +2586,68 @@ class MultiClients:
         S.rec_leg_ms("aster", (time.perf_counter() - t0) * 1000.0)
         return dict(receipt, via="ALO")
 
+    async def order_edgex(self, sym: str, qty: float, is_buy: bool, ref_px: float, slip_bp: float, reduce_only: bool, pre_pos: float | None = None):
+        t0 = time.perf_counter()
+        if self.edgex is None or sym not in self.edgex_spec:
+            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason="EdgeX未就绪或无规格", terminal=True)
+        from edgex_sdk.order.types import OrderSide, TimeInForce, OrderFillTransactionParams
+        sp = self.edgex_spec[sym]
+        worst = float(ref_px)
+        if reduce_only:
+            worst = worst * (1.0 + slip_bp / 1e4) if is_buy else worst * (1.0 - slip_bp / 1e4)
+        px_str, _ = quantize_dec(worst, sp["tick"], up=is_buy if reduce_only else not is_buy)
+        qty_str, _ = quantize_dec(abs(qty), sp["step"], up=False)
+        sz = float(qty_str)
+        S.note("order", f"EdgeX {sym} {'买' if is_buy else '卖'} {qty_str} IOC 限价 {px_str}" + (" 只减仓" if reduce_only else ""))
+        if DRY_RUN:
+            return fill_receipt(sz, sz, float(ref_px), True)
+        try:
+            resp = await self.edgex.create_limit_order(
+                contract_id=sp["contract_id"],
+                size=qty_str,
+                price=px_str,
+                side=OrderSide.BUY if is_buy else OrderSide.SELL,
+                time_in_force=TimeInForce.IMMEDIATE_OR_CANCEL,
+                reduce_only=reduce_only,
+            )
+        except Exception as err:
+            el_ms = (time.perf_counter() - t0) * 1000.0
+            S.note("err", f"EdgeX {sym} 下单异常 ({el_ms:.0f}ms): {str(err)[:160]}")
+            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason=str(err)[:120], uncertain=False, terminal=True)
+        el_ms = (time.perf_counter() - t0) * 1000.0
+        if not isinstance(resp, dict) or resp.get("code") != "SUCCESS":
+            S.note("err", f"EdgeX {sym} 下单失败 ({el_ms:.0f}ms): {str(resp)[:180]}")
+            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason=str(resp)[:120], uncertain=False, terminal=True)
+        oid = str(((resp.get("data") or {}).get("orderId")) or "")
+        filled = 0.0
+        avg_px = None
+        if oid:
+            await asyncio.sleep(0.08)
+            try:
+                fres = await self.edgex.get_order_fill_transactions(OrderFillTransactionParams(filter_order_id_list=[oid]))
+                rows = ((fres or {}).get("data") or {}).get("dataList") or []
+                tot_q = tot_not = 0.0
+                for row in rows:
+                    q = finite(row.get("fillSize")) or 0.0
+                    px = finite(row.get("fillPrice")) or 0.0
+                    if q > 0 and px > 0:
+                        tot_q += q
+                        tot_not += q * px
+                if tot_q > 0:
+                    filled = round(tot_q, sp["sz_dec"])
+                    avg_px = tot_not / tot_q
+            except Exception:
+                pass
+        S.rec_leg_ms("edgex", el_ms)
+        S.note("fill", f"EdgeX {sym} {el_ms:.0f}ms qty={filled:g} 终态=True")
+        return fill_receipt(sz, filled, avg_px, True, oid=oid)
+
     async def order(self, sym: str, vid: str, qty: float, is_buy: bool, ref_px: float, slip_bp: float, reduce_only: bool, pre_pos: float | None = None, *, entry_limit=None, client_order_id=None):
         if vid == "io" and not reduce_only:
             S.note("err", f"v6.5 硬拦截：已永久禁用 Hyperliquid io ({vid}) 开仓")
             return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason="已禁用HL-io开仓")
         if not reduce_only:
-            if vid not in ("aster", "arcus", "lt", "xyz") or entry_limit is None or not math.isfinite(float(entry_limit)) or float(entry_limit) <= 0:
+            if vid not in ("aster", "arcus", "lt", "xyz", "edgex") or entry_limit is None or not math.isfinite(float(entry_limit)) or float(entry_limit) <= 0:
                 return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason="开仓缺少有效硬限价")
             ref_px, slip_bp = float(entry_limit), 0.0
         if vid == "arcus":
@@ -2465,6 +2656,8 @@ class MultiClients:
             return await self.order_hl(sym, vid, qty, is_buy, ref_px, slip_bp, reduce_only)
         if vid == "aster":
             return await self.order_aster(sym, qty, is_buy, ref_px, slip_bp, reduce_only, pre_pos=pre_pos)
+        if vid == "edgex":
+            return await self.order_edgex(sym, qty, is_buy, ref_px, slip_bp, reduce_only, pre_pos=pre_pos)
         return await self.order_lt(sym, qty, is_buy, ref_px, slip_bp, reduce_only, pre_pos=pre_pos,
                                    client_order_id=client_order_id)
 
@@ -2489,6 +2682,12 @@ def venue_fee_pct(vid: str, sym: str | None = None) -> float:
             if tp is not None:
                 return float(tp)
         return float(S.cfg.get("feeAster", 0.0125))
+    if vid == "edgex":
+        if sym:
+            tp = (V.edgex_spec.get(sym) or {}).get("taker_pct")
+            if tp is not None:
+                return float(tp)
+        return float(S.cfg.get("feeEdgex", 0.0441))
     return float(S.cfg.get("feeLt", 0.0))
 
 
@@ -2769,6 +2968,23 @@ async def ws_aster():
         await asyncio.sleep(1.5)
 
 
+async def poll_edgex_books():
+    """Fast 23ms-RTT EdgeX V2 orderbook poller across all enabled US stock perpetuals."""
+    await asyncio.sleep(1.0)
+    while True:
+        try:
+            if V.edgex is not None and V.edgex_spec:
+                syms = [s for s in SYM_ORDER if s in V.edgex_spec and s in enabled_set()]
+                for i in range(0, len(syms), 6):
+                    batch = syms[i:i + 6]
+                    await asyncio.gather(*(V.refresh_one_book(s, "edgex") for s in batch), return_exceptions=True)
+                    BOOK_WAKE.set()
+                    await asyncio.sleep(0.15)
+        except Exception as e:
+            log.warning("poll_edgex_books: %s", e)
+        await asyncio.sleep(1.0)
+
+
 async def keep_connections_warm():
     """Keep TLS sockets hot on HL Exchange.session and Aster REST session every 8s."""
     await asyncio.sleep(1.5)
@@ -2990,6 +3206,8 @@ def pair_entry_req_ob(sym: str, va: str, vb: str, base_ob: float) -> float:
         return ob_s + 3.0 * sc
     if pair_s == {"xyz", "arcus"}:
         return ob_s + 4.0 * sc
+    if "edgex" in pair_s:
+        return ob_s + 3.5 * sc
     return ob_s + 10.0
 
 
@@ -4267,9 +4485,9 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         leg2, buy2, ref2, pre2 = va, buy_a, ref_a, pa0
 
     base_slip = float(S.cfg.get("slipCapBp", 8.0))
-    if not all(v in ("aster", "arcus", "lt", "xyz") for v in (leg1, leg2)):
+    if not all(v in ("aster", "arcus", "lt", "xyz", "edgex") for v in (leg1, leg2)):
         return
-    specs = {"aster": V.aster_spec, "arcus": V.arc_spec, "lt": V.lt_spec}
+    specs = {"aster": V.aster_spec, "arcus": V.arc_spec, "lt": V.lt_spec, "edgex": V.edgex_spec}
     for v in (leg1, leg2):
         if v == "xyz":
             if not (SYM_MAP[sym].get("xyz") and SYM_MAP[sym]["xyz"] in V.hl_spec):
@@ -5417,6 +5635,12 @@ def wallets_view():
             tot = len(SYM_ORDER)
             fee = f"Maker 0% | Taker {venue_fee_pct('aster')}% | 27ms直连"
             ws_ok = B.ws_healthy("aster", t)
+        elif wid == "edgex":
+            es = [s for s in SYM_ORDER if s in V.edgex_spec]
+            on = sum(1 for s in es if B.fresh(s, "edgex", t))
+            tot = len(es) or 18
+            fee = f"Maker 0.0392% | Taker {venue_fee_pct('edgex'):.4f}% | 23ms直连"
+            ws_ok = B.ws_healthy("edgex", t)
         else:
             on = sum(1 for s in SYM_ORDER if B.fresh(s, "lt", t))
             tot = len(SYM_ORDER)
@@ -5452,6 +5676,7 @@ def loss_view():
         equityHl=last.get("hl"),
         equityLt=last.get("lt"),
         equityAster=last.get("aster"),
+        equityEdgex=last.get("edgex"),
         resetAt=S.loss.get("resetAt"),
     )
 
@@ -5530,7 +5755,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v6.5-hl-xyz-on",
+        engine="equity-multi-v7.0-five-venue-edgex",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
@@ -5718,6 +5943,7 @@ async def main():
         ws_hl(), poll_hl_stale(),
         ws_lt(),
         ws_aster(),
+        poll_edgex_books(),
         keep_connections_warm(),
         poll_balances(),
         engine(),

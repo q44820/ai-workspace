@@ -772,7 +772,7 @@ function draw(d){
       <div class="pv">${fmtPctBundle(b, u, sgn)}</div>
     </div>`).join("");
   const pv = pf.venues || {};
-  const vNames = [["arcus","Arcus"],["xyz","HL-xyz"],["io","HL-io"],["lt","Lighter"],["aster","Aster"]];
+  const vNames = [["arcus","Arcus"],["xyz","HL-xyz"],["lt","Lighter"],["aster","Aster"],["edgex","EdgeX"]];
   const vParts = vNames.map(([k, nm]) => pv[k]?.n ? `${nm} P50 ${Math.round(pv[k].p50)}ms / P95 ${Math.round(pv[k].p95)}ms (n=${pv[k].n})` : `${nm} —`);
   $("perfVenues").textContent = vParts.join(" ｜ ");
 
