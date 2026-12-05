@@ -3021,15 +3021,53 @@ async def keep_connections_warm():
         await asyncio.sleep(8.0)
 
 
+async def auto_settle_pending_bills():
+    """Periodic 15s background sweep: drop 0-fill noise recoveries & retry any unsettled trade/recovery bills."""
+    try:
+        changed = False
+        keep = []
+        for rec in list(S.recoveries):
+            if rec.get("phase") == "closed" and rec.get("flatVerified") is True:
+                has_fill = any((finite(o.get("filled")) or 0.0) > 0 for o in (rec.get("opening") or []) + (rec.get("closing") or []))
+                if not has_fill and finite(rec.get("u")) is None and not isinstance(rec.get("pnlVerifiedNano"), int):
+                    changed = True
+                    continue
+                if not isinstance(rec.get("pnlVerifiedNano"), int) and rec.get("billSource") != "suspect":
+                    if int(rec.get("_billTries", 0)) < 5:
+                        rec["_billTries"] = int(rec.get("_billTries", 0)) + 1
+                        asyncio.create_task(verify_recovery_bill_async(rec))
+                        if _reconcile_recovery_row(rec):
+                            changed = True
+            keep.append(rec)
+        if len(keep) != len(S.recoveries):
+            S.recoveries = keep
+            changed = True
+        for row in S.trades[-30:]:
+            if row.get("live") and not isinstance(row.get("pnlVerifiedNano"), int) and not row.get("pendingCloseBasis"):
+                if int(row.get("_billTries", 0)) < 5:
+                    row["_billTries"] = int(row.get("_billTries", 0)) + 1
+                    asyncio.create_task(verify_trade_bill_async(row))
+                    if _reconcile_trade_row(row):
+                        changed = True
+        if changed:
+            S.save()
+    except Exception:
+        pass
+
+
 async def poll_balances():
     breach_streak = 0
     last_recon_try = 0.0
+    last_bill_sweep = 0.0
     while True:
         try:
             res = await V.read_all_accounts()
             if V.ready and not V.startup_reconciled and not S.busy and (time.time() - last_recon_try >= 8.0):
                 last_recon_try = time.time()
                 await V.reconcile_startup(res)
+            if V.ready and (time.time() - last_bill_sweep >= 15.0):
+                last_bill_sweep = time.time()
+                await auto_settle_pending_bills()
             t = now_ms()
             eqs = {}
             all_ok = True
@@ -4199,11 +4237,16 @@ async def recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, reason):
         intent.update(lastPositions={va: pa, vb: pb}, flatVerified=(abs(pa - pa0) < 1e-4 and abs(pb - pb0) < 1e-4))
         if abs(pa - pa0) < 1e-4 and abs(pb - pb0) < 1e-4:
             intent.update(lastPositions={va: pa, vb: pb}, flatVerified=True, resolvedAt=now_ms(), phase="closed")
-            if complete and balanced:
-                price_entry_recovery(intent)
-            _reconcile_recovery_row(intent)
-            S.recoveries.append(intent)
-            S.note("sys", f"{sym} 开仓已核对归零 ({reason})")
+            has_any_fill = any((finite(o.get("filled")) or 0.0) > 0 for o in (intent.get("opening") or []) + (intent.get("closing") or []))
+            if has_any_fill:
+                if complete and balanced:
+                    price_entry_recovery(intent)
+                _reconcile_recovery_row(intent)
+                S.recoveries.append(intent)
+                asyncio.create_task(verify_recovery_bill_async(intent))
+                S.note("sys", f"{sym} 开仓回补已核对归零 ({reason})")
+            else:
+                S.note("sys", f"{sym} 开仓未成交已归零，不记入回补账单 ({reason})")
             S.entryIntent = None
             S.save()
         else:
@@ -4978,6 +5021,7 @@ async def review_close_prices():
         rec.pop("pendingCloseBasis")
         rec.pop("checkPriceAt")
         _reconcile_trade_row(rec)
+        asyncio.create_task(verify_trade_bill_async(rec))
         S.save()
 
 
@@ -5770,7 +5814,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v7.1-overnight-resilient",
+        engine="equity-multi-v7.2-clean-ledger",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
