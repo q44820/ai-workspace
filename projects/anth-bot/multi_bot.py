@@ -107,26 +107,26 @@ EQUITY_MAX_AGE_MS = 25000
 BOOK_WAKE = asyncio.Event()
 
 SYMBOLS = [
-    dict(sym="QQQ",   label="QQQ",   arcus="QQQ-USD",   arcus_id=24, xyz=None,        io=None,      lt_id=129,   aster="QQQUSDT"),
-    dict(sym="SPY",   label="SPY",   arcus="SPY-USD",   arcus_id=23, xyz=None,        io=None,      lt_id=128,   aster="SPYUSDT"),
-    dict(sym="NVDA",  label="NVDA",  arcus="NVDA-USD",  arcus_id=28, xyz="xyz:NVDA",  io="io:NVDA", lt_id=110,   aster="NVDAUSDT"),
-    dict(sym="SNDK",  label="SNDK",  arcus="SNDK-USD",  arcus_id=33, xyz="xyz:SNDK",  io="io:SNDK", lt_id=11649, aster="SNDKUSDT"),
-    dict(sym="AAPL",  label="AAPL",  arcus="AAPL-USD",  arcus_id=30, xyz="xyz:AAPL",  io=None,      lt_id=113,   aster="AAPLUSDT"),
-    dict(sym="MSFT",  label="MSFT",  arcus="MSFT-USD",  arcus_id=32, xyz="xyz:MSFT",  io=None,      lt_id=115,   aster="MSFTUSDT"),
-    dict(sym="GOOGL", label="GOOGL", arcus="GOOGL-USD", arcus_id=14, xyz="xyz:GOOGL", io=None,      lt_id=116,   aster="GOOGLUSDT"),
-    dict(sym="AMZN",  label="AMZN",  arcus="AMZN-USD",  arcus_id=31, xyz="xyz:AMZN",  io=None,      lt_id=114,   aster="AMZNUSDT"),
-    dict(sym="META",  label="META",  arcus="META-USD",  arcus_id=15, xyz="xyz:META",  io=None,      lt_id=117,   aster="METAUSDT"),
-    dict(sym="TSLA",  label="TSLA",  arcus="TSLA-USD",  arcus_id=29, xyz="xyz:TSLA",  io=None,      lt_id=112,   aster="TSLAUSDT"),
-    dict(sym="ORCL",  label="ORCL",  arcus="ORCL-USD",  arcus_id=37, xyz="xyz:ORCL",  io=None,      lt_id=165,   aster="ORCLUSDT"),
-    dict(sym="ANT",   label="ANT",   arcus="ANT-USD",   arcus_id=88, xyz="xyz:ANT",   io=None,      lt_id=10902, aster="ANTUSDT"),
-    dict(sym="MU", label="MU", arcus="MU-USD", arcus_id=16, xyz=None, io=None, lt_id=164, aster="MUUSDT"),
-    dict(sym="AMD", label="AMD", arcus="AMD-USD", arcus_id=9, xyz=None, io=None, lt_id=138, aster="AMDUSDT"),
-    dict(sym="MSTR", label="MSTR", arcus="MSTR-USD", arcus_id=47, xyz=None, io=None, lt_id=122, aster="MSTRUSDT"),
-    dict(sym="CRCL", label="CRCL", arcus="CRCL-USD", arcus_id=19, xyz=None, io=None, lt_id=121, aster="CRCLUSDT"),
-    dict(sym="SPCX", label="SPCX", arcus="SPCX-USD", arcus_id=38, xyz=None, io=None, lt_id=194, aster="SPCXUSDT"),
-    dict(sym="SKHY", label="SKHY", arcus="SKHY-USD", arcus_id=44, xyz=None, io=None, lt_id=216, aster="SKHYUSDT"),
-    dict(sym="HOOD", label="HOOD", arcus="HOOD-USD", arcus_id=18, xyz=None, io=None, lt_id=108, aster="HOODUSDT"),
-    dict(sym="NBIS", label="NBIS", arcus="NBIS-USD", arcus_id=46, xyz=None, io=None, lt_id=189, aster="NBISUSDT"),
+    dict(sym="QQQ",   label="QQQ",   arcus="QQQ-USD",   arcus_id=24, xyz=None,        io=None, lt_id=129,   aster="QQQUSDT"),
+    dict(sym="SPY",   label="SPY",   arcus="SPY-USD",   arcus_id=23, xyz=None,        io=None, lt_id=128,   aster="SPYUSDT"),
+    dict(sym="NVDA",  label="NVDA",  arcus="NVDA-USD",  arcus_id=28, xyz="xyz:NVDA",  io=None, lt_id=110,   aster="NVDAUSDT"),
+    dict(sym="SNDK",  label="SNDK",  arcus="SNDK-USD",  arcus_id=33, xyz="xyz:SNDK",  io=None, lt_id=11649, aster="SNDKUSDT"),
+    dict(sym="AAPL",  label="AAPL",  arcus="AAPL-USD",  arcus_id=30, xyz="xyz:AAPL",  io=None, lt_id=113,   aster="AAPLUSDT"),
+    dict(sym="MSFT",  label="MSFT",  arcus="MSFT-USD",  arcus_id=32, xyz="xyz:MSFT",  io=None, lt_id=115,   aster="MSFTUSDT"),
+    dict(sym="GOOGL", label="GOOGL", arcus="GOOGL-USD", arcus_id=14, xyz="xyz:GOOGL", io=None, lt_id=116,   aster="GOOGLUSDT"),
+    dict(sym="AMZN",  label="AMZN",  arcus="AMZN-USD",  arcus_id=31, xyz="xyz:AMZN",  io=None, lt_id=114,   aster="AMZNUSDT"),
+    dict(sym="META",  label="META",  arcus="META-USD",  arcus_id=15, xyz="xyz:META",  io=None, lt_id=117,   aster="METAUSDT"),
+    dict(sym="TSLA",  label="TSLA",  arcus="TSLA-USD",  arcus_id=29, xyz="xyz:TSLA",  io=None, lt_id=112,   aster="TSLAUSDT"),
+    dict(sym="ORCL",  label="ORCL",  arcus="ORCL-USD",  arcus_id=37, xyz="xyz:ORCL",  io=None, lt_id=165,   aster="ORCLUSDT"),
+    dict(sym="ANT",   label="ANT",   arcus="ANT-USD",   arcus_id=88, xyz="xyz:ANT",   io=None, lt_id=10902, aster="ANTUSDT"),
+    dict(sym="MU",    label="MU",    arcus="MU-USD",    arcus_id=16, xyz="xyz:MU",    io=None, lt_id=164,   aster="MUUSDT"),
+    dict(sym="AMD",   label="AMD",   arcus="AMD-USD",   arcus_id=9,  xyz="xyz:AMD",   io=None, lt_id=138,   aster="AMDUSDT"),
+    dict(sym="MSTR",  label="MSTR",  arcus="MSTR-USD",  arcus_id=47, xyz="xyz:MSTR",  io=None, lt_id=122,   aster="MSTRUSDT"),
+    dict(sym="CRCL",  label="CRCL",  arcus="CRCL-USD",  arcus_id=19, xyz="xyz:CRCL",  io=None, lt_id=121,   aster="CRCLUSDT"),
+    dict(sym="SPCX",  label="SPCX",  arcus="SPCX-USD",  arcus_id=38, xyz="xyz:SPCX",  io=None, lt_id=194,   aster="SPCXUSDT"),
+    dict(sym="SKHY",  label="SKHY",  arcus="SKHY-USD",  arcus_id=44, xyz="xyz:SKHY",  io=None, lt_id=216,   aster="SKHYUSDT"),
+    dict(sym="HOOD",  label="HOOD",  arcus="HOOD-USD",  arcus_id=18, xyz="xyz:HOOD",  io=None, lt_id=108,   aster="HOODUSDT"),
+    dict(sym="NBIS",  label="NBIS",  arcus="NBIS-USD",  arcus_id=46, xyz="xyz:NBIS",  io=None, lt_id=189,   aster="NBISUSDT"),
 ]
 
 SYM_MAP = {s["sym"]: s for s in SYMBOLS}
@@ -143,13 +143,13 @@ LT_ID_TO_BASE = {s["lt_id"]: s["sym"] for s in SYMBOLS if s.get("lt_id") is not 
 ASTER_SYM_TO_BASE = {s["aster"]: s["sym"] for s in SYMBOLS if s.get("aster")}
 
 ALL_VENUES = ("arcus", "xyz", "io", "lt", "aster")
-ACTIVE_TRADE_VENUES = ("arcus", "lt", "aster")
+ACTIVE_TRADE_VENUES = ("arcus", "xyz", "lt", "aster")
 WALLETS = ("arcus", "hl", "lt", "aster")
-ACTIVE_WALLETS = ("arcus", "lt", "aster")
+ACTIVE_WALLETS = ("arcus", "hl", "lt", "aster")
 ETF_HALF_SYMS = frozenset(("QQQ", "SPY"))
 CORE_BLUECHIP_SYMS = ["QQQ", "SPY", "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA"]
 VENUE_SHORT = {"arcus": "Arcus", "xyz": "HL-xyz", "io": "HL-io", "lt": "Lighter", "aster": "Aster"}
-WALLET_LABELS = {"arcus": "Arcus", "hl": "Hyperliquid (已禁用下单·仅参考)", "lt": "Lighter", "aster": "Aster"}
+WALLET_LABELS = {"arcus": "Arcus", "hl": "Hyperliquid (xyz)", "lt": "Lighter", "aster": "Aster"}
 
 
 def sym_bp_scale(sym: str) -> float:
@@ -2017,7 +2017,7 @@ class MultiClients:
         coin = SYM_MAP[sym][vid]
         sp = self.hl_spec.get(coin) or dict(sz_dec=3)
         sz_dec = int(sp["sz_dec"])
-        worst = ref_px * (1.0 + slip_bp / 1e4) if is_buy else ref_px * (1.0 - slip_bp / 1e4)
+        worst = float(ref_px) * (1.0 + slip_bp / 1e4) if is_buy else float(ref_px) * (1.0 - slip_bp / 1e4)
         px = hl_fmt_px(worst, sz_dec, is_buy)
         sz = round(abs(qty), sz_dec)
         S.note("order", f"HL {coin} {'买' if is_buy else '卖'} {sz} IOC 限价 {px}" + (" 只减仓" if reduce_only else ""))
@@ -2452,13 +2452,13 @@ class MultiClients:
         return dict(receipt, via="ALO")
 
     async def order(self, sym: str, vid: str, qty: float, is_buy: bool, ref_px: float, slip_bp: float, reduce_only: bool, pre_pos: float | None = None, *, entry_limit=None, client_order_id=None):
-        if vid in ("xyz", "io") and not reduce_only:
-            S.note("err", f"v5.0 硬拦截：已禁用 Hyperliquid ({vid}) 开仓")
-            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason="v5.0已禁用Hyperliquid开仓")
+        if vid == "io" and not reduce_only:
+            S.note("err", f"v6.5 硬拦截：已永久禁用 Hyperliquid io ({vid}) 开仓")
+            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason="已禁用HL-io开仓")
         if not reduce_only:
-            if vid not in ("aster", "arcus", "lt") or entry_limit is None or not math.isfinite(float(entry_limit)) or entry_limit <= 0:
+            if vid not in ("aster", "arcus", "lt", "xyz") or entry_limit is None or not math.isfinite(float(entry_limit)) or float(entry_limit) <= 0:
                 return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason="开仓缺少有效硬限价")
-            ref_px, slip_bp = entry_limit, 0.0
+            ref_px, slip_bp = float(entry_limit), 0.0
         if vid == "arcus":
             return await self.order_arcus(sym, qty, is_buy, ref_px, slip_bp, reduce_only, pre_pos=pre_pos)
         if vid in ("xyz", "io"):
@@ -2984,6 +2984,12 @@ def pair_entry_req_ob(sym: str, va: str, vb: str, base_ob: float) -> float:
         return ob_s + 1.0 * sc
     if pair_s == {"arcus", "aster"}:
         return ob_s + 2.5 * sc
+    if pair_s == {"xyz", "lt"}:
+        return ob_s + 2.0 * sc
+    if pair_s == {"xyz", "aster"}:
+        return ob_s + 3.0 * sc
+    if pair_s == {"xyz", "arcus"}:
+        return ob_s + 4.0 * sc
     return ob_s + 10.0
 
 
@@ -4261,14 +4267,22 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         leg2, buy2, ref2, pre2 = va, buy_a, ref_a, pa0
 
     base_slip = float(S.cfg.get("slipCapBp", 8.0))
-    if not all(v in ("aster", "arcus", "lt") for v in (leg1, leg2)):
+    if not all(v in ("aster", "arcus", "lt", "xyz") for v in (leg1, leg2)):
         return
     specs = {"aster": V.aster_spec, "arcus": V.arc_spec, "lt": V.lt_spec}
-    if any(sym not in specs[v] for v in (leg1, leg2)):
-        mark_pair_backoff(sym, pk, "precheck", "缺少交易所价格精度")
-        return
-    spec2 = specs[leg2][sym]
-    hedge_tick = Decimal(1).scaleb(-int(spec2["px_dec"])) if leg2 == "lt" else spec2["tick"]
+    for v in (leg1, leg2):
+        if v == "xyz":
+            if not (SYM_MAP[sym].get("xyz") and SYM_MAP[sym]["xyz"] in V.hl_spec):
+                mark_pair_backoff(sym, pk, "precheck", "缺少HL-xyz精度")
+                return
+        elif sym not in specs[v]:
+            mark_pair_backoff(sym, pk, "precheck", "缺少交易所价格精度")
+            return
+    if leg2 == "xyz":
+        hedge_tick = Decimal("0.01")
+    else:
+        spec2 = specs[leg2][sym]
+        hedge_tick = Decimal(1).scaleb(-int(spec2["px_dec"])) if leg2 == "lt" else spec2["tick"]
     hedge_marg = marg_b if leg2 == vb else marg_a
     first_quote = trap_px_use if is_maker_track else marg1
     # Keep the configured slippage cap on the taker first leg as well.
@@ -5516,7 +5530,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v6.4-full-trail-dual-lock",
+        engine="equity-multi-v6.5-hl-xyz-on",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
