@@ -118,7 +118,7 @@ SYMBOLS = [
     dict(sym="QQQ",   label="QQQ",   arcus="QQQ-USD",   arcus_id=24, xyz=None,        io=None, lt_id=129,   aster="QQQUSDT",  edgex="QQQUSDC"),
     dict(sym="SPY",   label="SPY",   arcus="SPY-USD",   arcus_id=23, xyz=None,        io=None, lt_id=128,   aster="SPYUSDT",  edgex="SPYUSDC"),
     dict(sym="NVDA",  label="NVDA",  arcus="NVDA-USD",  arcus_id=28, xyz="xyz:NVDA",  io=None, lt_id=110,   aster="NVDAUSDT", edgex="NVDAUSDC"),
-    dict(sym="SNDK",  label="SNDK",  arcus="SNDK-USD",  arcus_id=33, xyz="xyz:SNDK",  io=None, lt_id=11649, aster="SNDKUSDT", edgex="SNDKUSDC"),
+    dict(sym="SNDK",  label="SNDK",  arcus="SNDK-USD",  arcus_id=33, xyz="xyz:SNDK",  io=None, lt_id=11649, aster="SNDKUSDT", edgex=None),
     dict(sym="AAPL",  label="AAPL",  arcus="AAPL-USD",  arcus_id=30, xyz="xyz:AAPL",  io=None, lt_id=113,   aster="AAPLUSDT", edgex="AAPLUSDC"),
     dict(sym="MSFT",  label="MSFT",  arcus="MSFT-USD",  arcus_id=32, xyz="xyz:MSFT",  io=None, lt_id=115,   aster="MSFTUSDT", edgex="MSFTUSDC"),
     dict(sym="GOOGL", label="GOOGL", arcus="GOOGL-USD", arcus_id=14, xyz="xyz:GOOGL", io=None, lt_id=116,   aster="GOOGLUSDT",edgex="GOOGLUSDC"),
@@ -1078,7 +1078,7 @@ class MultiClients:
             self.err = None
             if isinstance(S.alert, str) and S.alert.startswith(("启动对账异常", "⚠️ 启动对账")):
                 S.alert = None
-            S.note("sys", f"三所账户核对完成，已登记 {len(S.positions)} 笔仓位")
+            S.note("sys", f"五所账户核对完成，已登记 {len(S.positions)} 笔仓位")
         S.save()
         return self.startup_reconciled
 
@@ -1165,7 +1165,7 @@ class MultiClients:
                     for c in clist:
                         cname = str(c.get("contractName") or "")
                         sym_e = name_to_sym.get(cname)
-                        if not sym_e:
+                        if not sym_e or not c.get("enableDisplay", True) or not c.get("enableTrade", True):
                             continue
                         cid = str(c.get("contractId") or "")
                         step_s = str(c.get("stepSize") or "0.01")
@@ -1342,7 +1342,8 @@ class MultiClients:
             elif vid == "edgex" and self.edgex is not None:
                 sp = self.edgex_spec.get(sym)
                 if sp:
-                    d = await self.edgex.quote.get_order_book_depth(sp["contract_id"], limit=15)
+                    from edgex_sdk.quote.client import GetOrderBookDepthParams
+                    d = await self.edgex.quote.get_order_book_depth(GetOrderBookDepthParams(contract_id=sp["contract_id"], limit=15))
                     rows = (d or {}).get("data") or []
                     bk = rows[0] if isinstance(rows, list) and rows else (rows if isinstance(rows, dict) else {})
                     bl = sorted(((float(x["price"]), float(x["size"])) for x in (bk.get("bids") or [])[:12] if float(x.get("size") or 0) > 0), key=lambda x: x[0], reverse=True)
@@ -5628,7 +5629,7 @@ def wallets_view():
             hl_pairs = list(HL_COIN_TO_TARGET.values())
             on = sum(1 for s, v in hl_pairs if B.fresh(s, v, t))
             tot = len(hl_pairs)
-            fee = "v5.0已禁用下单 · 余额不计入熔断"
+            fee = f"Maker 0% | Taker {venue_fee_pct('xyz')}% | 18美股已启用"
             ws_ok = B.ws_healthy("xyz", t)
         elif wid == "aster":
             on = sum(1 for s in SYM_ORDER if B.fresh(s, "aster", t))
