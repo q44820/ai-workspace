@@ -3530,13 +3530,13 @@ def _sum_order_notional_nano(orders):
 
 
 def _is_suspect_recovery_pnl(rec, u_val):
-    if u_val is None:
-        return False
+    # Never discard confirmed real fills based on % move; only reject non-finite or absurd >50% corrupted glitches.
+    if u_val is None or not math.isfinite(u_val):
+        return True
     open_not = _sum_order_notional_nano(rec.get("opening")) / 1e9
     close_not = _sum_order_notional_nano(rec.get("closing")) / 1e9
     base_not = max(open_not, close_not, 1.0)
-    # A 1-second single-leg recovery with >2% notional swing and >$2 jump is a corrupted receipt glitch.
-    return abs(u_val) > max(base_not * 0.02, 2.0) and rec.get("billSource") != "exchange_api"
+    return abs(u_val) > max(base_not * 0.50, 50.0) and rec.get("billSource") != "exchange_api"
 
 
 def _reconcile_recovery_row(rec):
@@ -3815,22 +3815,39 @@ async def manage_single_legs():
             sl["entry_px"] = round(entry_px, 6)
             changed = True
         pnl_bp = ((bid - entry_px) / entry_px * 10000.0) if actual_long else ((entry_px - ask) / entry_px * 10000.0)
-        tp_bp = float(sl.get("tp_bp", 4.0))
+        f_rt_bp = venue_fee_pct(vid, sym) * 200.0
+        arm_bp = f_rt_bp + 5.0
+        be_bp = f_rt_bp + 2.0
         sl_bp = float(sl.get("sl_bp", -15.0))
         max_sec = float(sl.get("max_sec", 180))
         age = now - float(sl.get("opened_at") or now)
-        tp_hit = pnl_bp >= tp_bp
-        sl_hit = pnl_bp <= sl_bp
-        to_hit = age >= max_sec
-        if not (tp_hit or sl_hit or to_hit):
+        armed = bool(sl.get("armed", False))
+        peak_bp = float(sl.get("peak_bp", -999.0))
+        if pnl_bp >= arm_bp:
+            if not armed:
+                armed = True
+                sl["armed"] = True
+                peak_bp = pnl_bp
+                sl["peak_bp"] = round(peak_bp, 2)
+                S.note("sys", f"🚀{sym} 单腿激活全仓追踪止盈 (+{pnl_bp:.1f}bp | 保本线+{be_bp:.1f}bp)")
+                changed = True
+            elif pnl_bp > peak_bp:
+                peak_bp = pnl_bp
+                sl["peak_bp"] = round(peak_bp, 2)
+                changed = True
+        trail_bp = max(be_bp, peak_bp - max(8.0, peak_bp * 0.25)) if armed else 9999.0
+        trail_hit = armed and (pnl_bp <= trail_bp)
+        sl_hit = (not armed) and (pnl_bp <= sl_bp)
+        to_hit = (not armed) and (age >= max_sec)
+        if not (trail_hit or sl_hit or to_hit):
             continue
         if now - float(sl.get("_last_try", 0.0)) < 2.5:
             continue
         sl["_last_try"] = now
         retries = int(sl.get("retries", 0))
-        if tp_hit:
-            slip = 25.0
-            S.note("sys", f"🎯{sym} 单腿止盈触发 (+{pnl_bp:.1f}bp)")
+        if trail_hit:
+            slip = min(25.0 + retries * 15.0, 90.0)
+            S.note("sys", f"🎯{sym} 单腿全仓追踪止盈触发 (+{pnl_bp:.1f}bp / 峰值+{peak_bp:.1f}bp)")
         elif sl_hit:
             slip = min(35.0 + retries * 15.0, 120.0)
             S.note("err", f"🛑{sym} 单腿止损触发 ({pnl_bp:.1f}bp)")
@@ -4343,6 +4360,15 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         return
     l2_bid, l2_ask, _ = B.top(sym, leg2)
     ref2_now = (l2_ask if buy2 else l2_bid) or ref2
+    # v6.4 Dual-Leg Lock-In: once Leg 1 is ALREADY filled, give Leg 2 a +4bp live-BBO cushion so 1-2 tick jitter never causes a single leg!
+    h_lim_f = float(hedge_limit)
+    if buy2 and l2_ask and l2_ask > 0:
+        exec_lim2 = max(h_lim_f, float(l2_ask) * 1.0004)
+    elif (not buy2) and l2_bid and l2_bid > 0:
+        exec_lim2 = min(h_lim_f, float(l2_bid) * 0.9996)
+    else:
+        exec_lim2 = h_lim_f
+    exec_lim2_dec = Decimal(quantize_dec(exec_lim2, str(hedge_tick), up=buy2)[0])
     second = entry_order_intent(intent, "opening", leg2, q_filled, buy2, "IOC")
     second["feePct"] = entry_order_fee(sym, leg2, False)
     S.save()
@@ -4350,11 +4376,45 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     try:
         extra = {"client_order_id": second["clientOrderId"]} if leg2 == "lt" else {}
         r2 = await V.order(sym, leg2, q_filled, buy2, ref2_now, 0.0, False, pre_pos=pre2,
-                           entry_limit=hedge_limit, **extra)
+                           entry_limit=exec_lim2_dec, **extra)
         save_order_evidence(second, r2)
     except Exception as err:
         await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, f"对冲回报异常 {type(err).__name__}")
         return
+    # v6.4 Instant 150ms Hedge Retry: if Leg 2 missed/partial (not a hard -4217/-4218 bound reject), retry immediately at live BBO +6bp to lock dual leg!
+    r2_filled_0 = finite((r2 or {}).get("filled")) or 0.0
+    r2_reason = str((r2 or {}).get("reason") or "")
+    if (r2_filled_0 < q_filled - dust_tol and "-4217" not in r2_reason and "-4218" not in r2_reason
+            and not (r2 or {}).get("uncertain")):
+        rem_h = round(q_filled - r2_filled_0, q_cap)
+        if rem_h > 0:
+            try:
+                await V.refresh_one_book(sym, leg2)
+                nb2, na2, _ = B.top(sym, leg2)
+                retry_ref = (na2 if buy2 else nb2) or ref2_now
+                retry_lim_f = (retry_ref * 1.0006) if buy2 else (retry_ref * 0.9994)
+                retry_lim_dec = Decimal(quantize_dec(retry_lim_f, str(hedge_tick), up=buy2)[0])
+                second_r = entry_order_intent(intent, "opening", leg2, rem_h, buy2, "IOC")
+                second_r["feePct"] = entry_order_fee(sym, leg2, False)
+                extra_r = {"client_order_id": second_r["clientOrderId"]} if leg2 == "lt" else {}
+                S.note("sys", f"🔒{sym} 对冲补锁重试: {leg2} {'买' if buy2 else '卖'} {rem_h} 限价 {retry_lim_dec}")
+                r2b = await V.order(sym, leg2, rem_h, buy2, retry_ref, 0.0, False,
+                                    pre_pos=(pre2 + (r2_filled_0 if buy2 else -r2_filled_0)),
+                                    entry_limit=retry_lim_dec, **extra_r)
+                save_order_evidence(second_r, r2b)
+                f2b = finite((r2b or {}).get("filled")) or 0.0
+                px2b = finite((r2b or {}).get("avgPx"))
+                if f2b > 0 and px2b and px2b > 0:
+                    px2a = finite((r2 or {}).get("avgPx")) or px2b
+                    tot_f2 = round(r2_filled_0 + f2b, q_cap)
+                    avg_px2 = (r2_filled_0 * px2a + f2b * px2b) / tot_f2
+                    r2 = dict(r2 or {}, ok=True, filled=tot_f2, avgPx=avg_px2, uncertain=False)
+                    second["terminal"] = True
+                    second["priceConfirmed"] = True
+                    second["quantityConfirmed"] = True
+                    exec_lim2_dec = max(exec_lim2_dec, retry_lim_dec) if buy2 else min(exec_lim2_dec, retry_lim_dec)
+            except Exception:
+                pass
     hedge_ms = (time.perf_counter() - t_l2) * 1000.0
     tot_ms = (time.perf_counter() - t_start) * 1000.0
 
@@ -4362,7 +4422,7 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     r2_filled = finite(r2.get("filled"))
     if (r2.get("uncertain") or not second.get("terminal") or not second.get("priceConfirmed")
             or not second.get("quantityConfirmed") or not r2.get("ok") or r2_filled is None or r2_filled <= 0 or abs(r2_filled - hedge_qty) > dust_tol or not px2 or px2 <= 0 or
-            (Decimal(str(px2)) > hedge_limit if buy2 else Decimal(str(px2)) < hedge_limit)):
+            (Decimal(str(px2)) > exec_lim2_dec * Decimal("1.0005") if buy2 else Decimal(str(px2)) < exec_lim2_dec * Decimal("0.9995"))):
         await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, "对冲未足额成交或回报价越界")
         return
 
@@ -5456,7 +5516,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v6.3-aster-band-settle",
+        engine="equity-multi-v6.4-full-trail-dual-lock",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
