@@ -964,7 +964,7 @@ class MultiClients:
         except Exception as e:
             log.warning("Arcus spec load failed: %s", e)
 
-        for dex in ("xyz", "io"):
+        for dex in ("xyz",):
             try:
                 async with s.post(HL_INFO, json={"type": "metaAndAssetCtxs", "dex": dex}) as r:
                     if r.status == 200:
@@ -973,10 +973,14 @@ class MultiClients:
                             coin = u.get("name", "")
                             if coin in HL_COIN_TO_TARGET:
                                 sym, vid = HL_COIN_TO_TARGET[coin]
+                                gm = (str(u.get("growthMode") or "").lower() == "enabled")
                                 self.hl_spec[coin] = dict(
                                     sz_dec=int(u.get("szDecimals", 3)),
                                     max_lev=int(u.get("maxLeverage", 10)),
                                     margin_mode=u.get("marginMode"),
+                                    growth_mode=gm,
+                                    taker_pct=0.00864 if gm else 0.0864,
+                                    maker_pct=0.00288 if gm else 0.0288,
                                 )
                                 B.fund[sym][vid] = finite(c.get("funding"))
             except Exception as e:
@@ -1059,13 +1063,16 @@ class MultiClients:
             tracked.update(((sym, va), (sym, vb)))
             pa, pb = cached_pos(sym, va), cached_pos(sym, vb)
             expected = qty if p["dir"] == "L" else -qty
-            if p.get("closing") or (math.isclose(pa, expected, abs_tol=1e-12, rel_tol=1e-12)
-                                    and math.isclose(pb, -expected, abs_tol=1e-12, rel_tol=1e-12)):
+            if p.get("closing") or (math.isclose(pa, expected, abs_tol=2e-3, rel_tol=1e-3)
+                                    and math.isclose(pb, -expected, abs_tol=2e-3, rel_tol=1e-3)):
                 p.pop("reconcileRequired", None)
                 continue
             p["reconcileRequired"] = True
             anomalies.append(f"{sym}({va}={pa:g}, {vb}={pb:g})")
 
+        for sl in getattr(S, "single_legs", []) or []:
+            if sl.get("sym") and sl.get("vid"):
+                tracked.add((sl["sym"], sl["vid"]))
         stray = [(s, v, q) for s, v, q in any_open_positions() if (s, v) not in tracked]
         self.startup_snapshot_ready = True
         self.startup_reconciled = not (anomalies or stray)
@@ -2674,6 +2681,11 @@ def venue_fee_pct(vid: str, sym: str | None = None) -> float:
                 return float(tp)
         return float(S.cfg.get("feeArcus", 0.0225))
     if vid == "xyz":
+        if sym:
+            coin = (SYM_MAP.get(sym) or {}).get("xyz")
+            tp = (V.hl_spec.get(coin) or {}).get("taker_pct") if coin else None
+            if tp is not None:
+                return float(tp)
         return float(S.cfg.get("feeXyz", 0.009))
     if vid == "io":
         return float(S.cfg.get("feeIo", 0.009))
@@ -3011,10 +3023,12 @@ async def keep_connections_warm():
 
 async def poll_balances():
     breach_streak = 0
+    last_recon_try = 0.0
     while True:
         try:
             res = await V.read_all_accounts()
-            if V.ready and not V.startup_snapshot_ready and not S.busy:
+            if V.ready and not V.startup_reconciled and not S.busy and (time.time() - last_recon_try >= 8.0):
+                last_recon_try = time.time()
                 await V.reconcile_startup(res)
             t = now_ms()
             eqs = {}
@@ -3043,13 +3057,13 @@ async def poll_balances():
                             S.loss["triggered"] = True
                             S.loss["triggeredAt"] = t
                             S.loss["triggeredLoss"] = net_loss
-                            S.alert = "三所合计净亏损已达上限，已停止新开仓；已有持仓仍按止损、回归和到时退出"
+                            S.alert = "五所合计净亏损已达上限，已停止新开仓；已有持仓仍按止损、回归和到时退出"
                             S.note("err", f"{S.alert} (连续3次核验实亏 {net_loss:.2f}U)")
                             S.save()
                     else:
                         breach_streak = 0
                 elif not S.alert:
-                    S.alert = "三所合计净亏损已达上限，已停止新开仓；已有持仓仍按止损、回归和到时退出"
+                    S.alert = "五所合计净亏损已达上限，已停止新开仓；已有持仓仍按止损、回归和到时退出"
             else:
                 S.loss["ready"] = False
         except Exception as e:
@@ -5756,7 +5770,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v7.0-five-venue-edgex",
+        engine="equity-multi-v7.1-overnight-resilient",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
