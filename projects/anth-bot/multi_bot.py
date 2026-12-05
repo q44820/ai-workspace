@@ -2262,9 +2262,23 @@ class MultiClients:
         t0 = time.perf_counter()
         sp = self.aster_spec.get(sym) or dict(symbol=SYM_MAP[sym]["aster"], tick="0.01", step="0.01")
         asym = sp["symbol"]
-        worst = ref_px
+        tick_f = float(sp["tick"])
+        worst = float(ref_px)
         if reduce_only:
-            worst = ref_px * (1.0 + slip_bp / 1e4) if is_buy else ref_px * (1.0 - slip_bp / 1e4)
+            worst = worst * (1.0 + slip_bp / 1e4) if is_buy else worst * (1.0 - slip_bp / 1e4)
+        else:
+            # Tighten entry IOC limit near live Aster BBO (+8bp max) so we don't needlessly trip off-hours -4217/-4218
+            b1, a1, _ = B.top(sym, "aster")
+            if is_buy and a1 and a1 > 0:
+                worst = min(worst, a1 * 1.0008)
+            elif (not is_buy) and b1 and b1 > 0:
+                worst = max(worst, b1 * 0.9992)
+        slot = ASTER_BOUNDS.get(sym)
+        if slot and time.time() <= float(slot.get("until") or 0):
+            if is_buy and slot.get("hi"):
+                worst = min(worst, float(slot["hi"]) - tick_f)
+            elif (not is_buy) and slot.get("lo"):
+                worst = max(worst, float(slot["lo"]) + tick_f)
         px_str, _ = quantize_dec(worst, sp["tick"], up=is_buy if reduce_only else not is_buy)
         qty_str, _ = quantize_dec(abs(qty), sp["step"], up=False)
         sz = float(qty_str)
@@ -2288,8 +2302,23 @@ class MultiClients:
             params["reduceOnly"] = "true"
 
         st_c, resp = await self._aster_req("POST", "/fapi/v3/order", params)
+        # Instant 1-shot clamp & retry if Aster off-hours price band (-4217/-4218) rejected a wide limit
+        if st_c == 400:
+            bkind, bval = record_aster_bound(sym, resp)
+            if bkind and bval and bval > 0:
+                clamped = (bval - tick_f) if bkind == "hi" else (bval + tick_f)
+                b1, a1, _ = B.top(sym, "aster")
+                can_retry = (is_buy and bkind == "hi" and (not a1 or a1 <= clamped * 1.0005)) or (
+                    (not is_buy) and bkind == "lo" and (not b1 or b1 >= clamped * 0.9995))
+                if can_retry and clamped > 0:
+                    px_retry, _ = quantize_dec(clamped, sp["tick"], up=not is_buy)
+                    if px_retry != px_str:
+                        params["price"] = px_retry
+                        S.note("sys", f"Aster {sym} 触发盘后价格笼子({bval})，自动钳位至 {px_retry} 秒重试")
+                        st_c, resp = await self._aster_req("POST", "/fapi/v3/order", params)
         el_ms = (time.perf_counter() - t0) * 1000.0
         if st_c != 200 or not isinstance(resp, dict):
+            record_aster_bound(sym, resp)
             S.note("err", f"Aster {sym} 下单失败 ({el_ms:.0f}ms, HTTP {st_c}): {str(resp)[:180]}")
             return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason=str(resp)[:120], uncertain=not (400 <= st_c < 500 and st_c not in (408, 429)), terminal=400 <= st_c < 500 and st_c not in (408, 429))
 
@@ -2883,6 +2912,47 @@ def pair_backoff_rem_ms(sym: str, pk: str, t: int) -> int:
     return max(0, hc_rem, pc_rem)
 
 
+ASTER_BOUNDS: dict[str, dict] = {}
+
+
+def record_aster_bound(sym: str, resp) -> tuple[str | None, float | None]:
+    """Parse Aster off-hours price band errors (-4217 upper / -4218 lower) and cache for 5 min."""
+    txt = str(resp or "")
+    m_hi = re.search(r"higher than\s+([0-9]+(?:\.[0-9]+)?)", txt, re.I)
+    if m_hi or "-4217" in txt:
+        val = finite(m_hi.group(1)) if m_hi else None
+        if val and val > 0:
+            slot = ASTER_BOUNDS.setdefault(sym, {})
+            slot["hi"] = float(val)
+            slot["until"] = time.time() + 300.0
+            return "hi", float(val)
+    m_lo = re.search(r"lower than\s+([0-9]+(?:\.[0-9]+)?)", txt, re.I)
+    if m_lo or "-4218" in txt:
+        val = finite(m_lo.group(1)) if m_lo else None
+        if val and val > 0:
+            slot = ASTER_BOUNDS.setdefault(sym, {})
+            slot["lo"] = float(val)
+            slot["until"] = time.time() + 300.0
+            return "lo", float(val)
+    return None, None
+
+
+def aster_bound_blocks(sym: str, sell_aster: bool, buf_bp: float = 5.0) -> bool:
+    slot = ASTER_BOUNDS.get(sym)
+    if not slot or time.time() > float(slot.get("until") or 0):
+        return False
+    bid, ask, _ = B.top(sym, "aster")
+    if not (bid and ask):
+        return False
+    frac = max(0.0001, float(buf_bp) / 1e4)
+    lo_b, hi_b = slot.get("lo"), slot.get("hi")
+    if sell_aster and lo_b and bid <= lo_b * (1.0 + frac):
+        return True
+    if (not sell_aster) and hi_b and ask >= hi_b * (1.0 - frac):
+        return True
+    return False
+
+
 def arcus_bound_blocks(sym: str, sell_arcus: bool, buf_bp: float = 20.0) -> bool:
     sp = V.arc_spec.get(sym)
     if not sp or not sp.get("outside_rth"):
@@ -3010,6 +3080,11 @@ def eval_sym_pair(sym: str, va: str, vb: str, t: int, notional: float, strict_ag
         bound_blocked = arcus_bound_blocks(sym, sell_arcus=(best_dir == "S"))
     elif vb == "arcus":
         bound_blocked = arcus_bound_blocks(sym, sell_arcus=(best_dir == "L"))
+    if not bound_blocked:
+        if va == "aster":
+            bound_blocked = aster_bound_blocks(sym, sell_aster=(best_dir == "S"))
+        elif vb == "aster":
+            bound_blocked = aster_bound_blocks(sym, sell_aster=(best_dir == "L"))
 
     return dict(
         sym=sym, pk=pk, bkey=bkey, a=va, b=vb,
@@ -3670,6 +3745,35 @@ async def _handoff_single_leg(sym, va, vb, vid, rem, intent, reason):
     return sl_entry
 
 
+def _finalize_single_leg_recovery(sl, sym, vid, close_buy=None, close_qty=None, res=None, ref_px=None):
+    """Ensure S.recoveries record is always marked closed/flatVerified and settled via exchange API."""
+    rec_match = next(
+        (r for r in reversed(S.recoveries) if r.get("id") == sl.get("id") or (r.get("sym") == sym and r.get("phase") != "closed")),
+        None,
+    )
+    if rec_match is None:
+        return
+    if close_buy is not None and close_qty is not None and close_qty > 0:
+        px_val = finite((res or {}).get("avgPx")) or finite(ref_px)
+        close_ord = dict(
+            venue=vid, isBuy=close_buy, requestedQty=close_qty,
+            filled=finite((res or {}).get("filled")) or close_qty,
+            avgPx=px_val,
+            quantityConfirmed=True, priceConfirmed=bool(px_val and px_val > 0),
+            terminal=True, oid=(res or {}).get("oid"), clientOrderId=(res or {}).get("clientOrderId"),
+            feePct=entry_order_fee(sym, vid, False),
+        )
+        rec_match.setdefault("closing", []).append(close_ord)
+    elif not rec_match.get("closing") and sl.get("_last_close_ord"):
+        rec_match.setdefault("closing", []).append(sl["_last_close_ord"])
+    rec_match["flatVerified"] = True
+    rec_match["phase"] = "closed"
+    rec_match["resolvedAt"] = now_ms()
+    price_entry_recovery(rec_match)
+    _reconcile_recovery_row(rec_match)
+    asyncio.create_task(verify_recovery_bill_async(rec_match))
+
+
 async def manage_single_legs():
     sls = getattr(S, "single_legs", None)
     if not sls:
@@ -3690,7 +3794,8 @@ async def manage_single_legs():
             if sl in S.single_legs:
                 S.single_legs.remove(sl)
                 changed = True
-            S.note("sys", f"{sym} 单腿已归零清理")
+            _finalize_single_leg_recovery(sl, sym, vid)
+            S.note("sys", f"{sym} 单腿已归零清理并回写账单")
             continue
         actual_long = (actual_pos > 0)
         close_qty = round(abs(actual_pos), 4) if abs(actual_pos) >= 1e-4 else round(abs(actual_pos), 6)
@@ -3736,28 +3841,19 @@ async def manage_single_legs():
         ref_px = ask if close_buy else bid
         try:
             res = await V.order(sym, vid, close_qty, close_buy, ref_px, slip, True, pre_pos=actual_pos)
+            px_val = finite((res or {}).get("avgPx")) or finite(ref_px)
+            sl["_last_close_ord"] = dict(
+                venue=vid, isBuy=close_buy, requestedQty=close_qty,
+                filled=finite((res or {}).get("filled")) or close_qty,
+                avgPx=px_val, quantityConfirmed=True, priceConfirmed=bool(px_val and px_val > 0),
+                terminal=True, oid=(res or {}).get("oid"), clientOrderId=(res or {}).get("clientOrderId"),
+                feePct=entry_order_fee(sym, vid, False),
+            )
             pa_after, _ = await V.read_pos_pair(sym, vid, vid)
             if abs(pa_after) < 1e-4:
                 if sl in S.single_legs:
                     S.single_legs.remove(sl)
-                # Write closing receipt back to S.recoveries so status immediately turns 已归零 + real PnL
-                rec_match = next((r for r in reversed(S.recoveries) if r.get("id") == sl.get("id") or (r.get("sym") == sym and r.get("phase") != "closed")), None)
-                if rec_match is not None:
-                    close_ord = dict(
-                        venue=vid, isBuy=close_buy, requestedQty=close_qty,
-                        filled=finite((res or {}).get("filled")) or close_qty,
-                        avgPx=finite((res or {}).get("avgPx")) or ref_px,
-                        quantityConfirmed=True, priceConfirmed=bool(finite((res or {}).get("avgPx"))),
-                        terminal=True, oid=(res or {}).get("oid"), clientOrderId=(res or {}).get("clientOrderId"),
-                        feePct=entry_order_fee(sym, vid, False),
-                    )
-                    rec_match.setdefault("closing", []).append(close_ord)
-                    rec_match["flatVerified"] = True
-                    rec_match["phase"] = "closed"
-                    rec_match["resolvedAt"] = now_ms()
-                    price_entry_recovery(rec_match)
-                    _reconcile_recovery_row(rec_match)
-                    asyncio.create_task(verify_recovery_bill_async(rec_match))
+                _finalize_single_leg_recovery(sl, sym, vid, close_buy, close_qty, res, ref_px)
                 S.note("sys", f"{sym} 单腿已归零清理并回写账单")
                 changed = True
             else:
@@ -5360,7 +5456,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v6.2-iceberg-3slice",
+        engine="equity-multi-v6.3-aster-band-settle",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
