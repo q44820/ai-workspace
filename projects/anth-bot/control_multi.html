@@ -1,0 +1,922 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>美股多标的跨所套利 v4 · 并发多仓 × 占比风控</title>
+<style>
+:root{
+  --bg:#0b0f17;--card:#121824;--card2:#0e1420;--bd:#232c3d;--tx:#e6edf3;--mut:#8b949e;
+  --g:#3fb950;--r:#f85149;--y:#d29922;--b:#58a6ff;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:1340px;margin:0 auto;padding:14px 16px 36px}
+.topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px 16px}
+.brand{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.brand h1{font-size:18px;margin:0;letter-spacing:.2px}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--bd);background:var(--card2)}
+.pill.live{background:#0f2a1a;border-color:#2ea043;color:var(--g)}
+.pill.stop{background:#2d2208;border-color:#9e6a03;color:var(--y)}
+.pill.err{background:#3d1214;border-color:#da3633;color:var(--r)}
+.pill.blu{background:#0e223d;border-color:#1f6feb;color:var(--b)}
+.pill.purp{background:#23143d;border-color:#8957e5;color:#d2a8ff}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block}
+.dot.on{background:var(--g);box-shadow:0 0 8px var(--g)}
+.dot.off{background:var(--r)}
+.actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button{background:#1b2434;color:var(--tx);border:1px solid var(--bd);border-radius:8px;padding:7px 14px;cursor:pointer;font-size:13px;font-weight:600;transition:.15s}
+button:hover:not(:disabled){border-color:var(--b);background:#222e42}
+button:disabled{opacity:.42;cursor:not-allowed}
+.btn-live{background:#153822;border-color:#2ea043;color:#7ee787}
+.btn-live.active{background:#238636;color:#fff}
+.btn-stop{background:#342609;border-color:#9e6a03;color:#e3b341}
+.btn-stop.active{background:#9e6a03;color:#fff}
+.btn-kill{background:#471417;border-color:#da3633;color:#ffa198}
+.btn-kill:hover:not(:disabled){background:#da3633;color:#fff}
+.btn-primary{background:#1f6feb;border-color:#388bfd;color:#fff}
+.btn-primary:hover:not(:disabled){background:#388bfd}
+.btn-sm{padding:4px 10px;font-size:12px}
+.alert{margin-top:12px;background:#3a1316;border:1px solid #f85149;color:#ffb4ad;border-radius:10px;padding:10px 14px;font-weight:600;display:none}
+.hero{display:grid;grid-template-columns:1.2fr 1fr;gap:12px;margin-top:12px}
+@media(max-width:980px){.hero{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px 16px}
+.card h2{font-size:14px;margin:0 0 12px;color:#c9d1d9;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-weight:600}
+.kpis{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+@media(max-width:560px){.kpis{grid-template-columns:1fr}}
+.kpi{background:var(--card2);border:1px solid var(--bd);border-radius:10px;padding:11px 13px}
+.kpi .k{font-size:12px;color:var(--mut);display:flex;justify-content:space-between;gap:6px}
+.kpi .v{font-size:21px;font-weight:700;margin:4px 0 2px;font-variant-numeric:tabular-nums}
+.kpi .sub{font-size:12px;color:var(--mut)}
+.pos{color:var(--g)}.neg{color:var(--r)}.yel{color:var(--y)}.blu{color:var(--b)}
+.bar{height:6px;background:#1c2433;border-radius:99px;overflow:hidden;margin-top:8px}
+.bar>i{display:block;height:100%;border-radius:99px;transition:width .25s}
+.pgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+@media(max-width:620px){.pgrid{grid-template-columns:repeat(2,1fr)}}
+.field label{display:block;font-size:12px;color:var(--mut);margin-bottom:4px}
+.field input{width:100%;background:#090d14;color:var(--tx);border:1px solid var(--bd);border-radius:8px;padding:7px 10px;font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
+.field input:focus{outline:none;border-color:var(--b)}
+.calc-box{margin-top:10px;background:#0e1726;border:1px solid #264a78;border-radius:10px;padding:9px 12px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px}
+.calc-main{font-size:17px;font-weight:700;color:var(--b)}
+.calc-sub{font-size:12px;color:#a5b4c8}
+.warn-txt{font-size:12px;color:var(--y);margin-top:6px;min-height:16px}
+.param-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px;flex-wrap:wrap}
+details{margin-top:10px;border-top:1px solid var(--bd);padding-top:8px}
+summary{cursor:pointer;font-size:12.5px;color:var(--b);user-select:none}
+.adv-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
+@media(max-width:560px){.adv-grid{grid-template-columns:repeat(2,1fr)}}
+.adv-grid .field input{font-size:13px;padding:6px 8px}
+.wallets{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:12px}
+@media(max-width:1100px){.wallets{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:760px){.wallets{grid-template-columns:1fr}}
+.wcard{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px 14px}
+.wcard .wh{display:flex;justify-content:space-between;align-items:center;font-weight:600;font-size:13.5px}
+.wcard .wv{font-size:18px;font-weight:700;margin:5px 0 2px;font-variant-numeric:tabular-nums}
+.wcard .ws{font-size:12px;color:var(--mut)}
+.perf-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+@media(max-width:860px){.perf-grid{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:500px){.perf-grid{grid-template-columns:1fr}}
+.pbox{background:var(--card2);border:1px solid var(--bd);border-radius:10px;padding:9px 12px;font-variant-numeric:tabular-nums}
+.pbox .pk{font-size:12px;color:var(--mut);display:flex;justify-content:space-between;gap:6px}
+.pbox .pv{font-size:14.5px;font-weight:700;margin-top:4px}
+.mid{display:grid;grid-template-columns:1.58fr 1fr;gap:12px;margin-top:12px}
+@media(max-width:1050px){.mid{grid-template-columns:1fr}}
+.chartbox{position:relative;height:320px}
+canvas{width:100%;height:100%;display:block}
+.tw{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}
+th,td{padding:7px 8px;border-bottom:1px solid #1c2433;text-align:right;white-space:nowrap}
+th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
+th{color:var(--mut);font-weight:600}
+tr.row-hot{background:rgba(63,185,80,.08)}
+tr.row-maker{background:rgba(137,87,229,.10)}
+tr.row-lock{background:rgba(248,81,73,.09)}
+tr.row-pos{background:rgba(88,166,255,.12)}
+tr.row-off{opacity:.48}
+.tag{display:inline-block;padding:2px 7px;border-radius:6px;font-size:11.5px;font-weight:600}
+.tag-g{background:#0f2a1a;color:var(--g);border:1px solid #2ea043}
+.tag-r{background:#3d1214;color:#ffa198;border:1px solid #da3633}
+.tag-y{background:#2d2208;color:#e3b341;border:1px solid #9e6a03}
+.tag-b{background:#0e223d;color:var(--b);border:1px solid #1f6feb}
+.tag-p{background:#23143d;color:#d2a8ff;border:1px solid #8957e5}
+.tag-m{background:#161d2b;color:var(--mut);border:1px solid #232c3d}
+.btn-tab{padding:3px 9px;font-size:11.5px;border-radius:6px;background:#141b27}
+.btn-tab.active{background:#1f6feb;border-color:#388bfd;color:#fff}
+.btn-tab.active.purp{background:#6e40c9;border-color:#8957e5;color:#fff}
+.s{font-size:12px;color:var(--mut)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input[type=checkbox]{width:15px;height:15px;accent-color:#1f6feb;cursor:pointer}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <h1>美股多标的跨所实盘套利 v5.4</h1>
+      <span class="pill" id="statusPill"><i class="dot off" id="statusDot"></i><span id="statusTxt">连接中…</span></span>
+      <span class="pill purp" id="dualPill" style="display:none">双轨制 ON</span>
+      <span class="s" id="healthTxt">—</span>
+    </div>
+    <div class="actions">
+      <button id="mLive" class="btn-live" type="button">开启实盘</button>
+      <button id="mStop" class="btn-stop" type="button">停止新开仓</button>
+      <button id="kill" class="btn-kill" type="button">一键全平并停止</button>
+    </div>
+  </div>
+  <div id="alertBar" class="alert"></div>
+
+  <div class="hero">
+    <div class="card">
+      <h2><span>全市场实时扫描总览（多仓并发 · 单所占比风控）</span><span class="s" id="syncTime">—</span></h2>
+      <div class="kpis">
+        <div class="kpi">
+          <div class="k"><span id="bestPairLbl">当前最优机会</span><span id="sigBadge" class="blu">—</span></div>
+          <div class="v" id="spr">—</div>
+          <div class="sub" id="dev">—</div>
+          <div class="bar"><i id="trigFill" style="width:0;background:var(--b)"></i></div>
+        </div>
+        <div class="kpi">
+          <div class="k"><span>已对账净盈亏</span><span id="wrTxt">—</span></div>
+          <div class="v" id="netPnl">—</div>
+          <div class="sub" id="tradeMeta">—</div>
+          <div class="sub" id="balanceSample">—</div>
+        </div>
+        <div class="kpi">
+          <div class="k"><span>四所合并总权益 & 止损线</span><span id="lossBadge">—</span></div>
+          <div class="v" id="totEq">—</div>
+          <div class="sub" id="lossSub">—</div>
+          <div class="bar"><i id="lossFill" style="width:0;background:var(--g)"></i></div>
+        </div>
+        <div class="kpi">
+          <div class="k"><span>当前并发持仓状态（同币互斥）</span><span id="posTag">—</span></div>
+          <div class="v" id="posHead">—</div>
+          <div class="sub" id="posDetail">—</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span>核心开仓、并发持仓与单所占比风控</span><span class="s">按百分比自动缩放 · 超限拦截</span></h2>
+      <div class="pgrid">
+        <div class="field">
+          <label for="q_openBp">主轨吃单阈值 (bp)</label>
+          <input id="q_openBp" type="number" step="0.5" min="1" placeholder="25">
+        </div>
+        <div class="field">
+          <label for="q_maxOpenBp">高价差风控上限 (bp)</label>
+          <input id="q_maxOpenBp" type="number" step="10" min="50" placeholder="300">
+        </div>
+        <div class="field">
+          <label for="q_margin">单边保证金 (U)</label>
+          <input id="q_margin" type="number" step="1" min="5" placeholder="30">
+        </div>
+        <div class="field">
+          <label for="q_lev">合约杠杆 (倍)</label>
+          <input id="q_lev" type="number" step="1" min="1" max="10" placeholder="3">
+        </div>
+        <div class="field">
+          <label for="q_maxConcurrent">最大并发持仓 (仓)</label>
+          <input id="q_maxConcurrent" type="number" step="1" min="1" max="8" placeholder="3">
+        </div>
+        <div class="field">
+          <label for="q_maxUtilPct">单所最大占比 (%)</label>
+          <input id="q_maxUtilPct" type="number" step="5" min="15" max="85" placeholder="65">
+        </div>
+        <div class="field">
+          <label for="q_makerOpenBp" style="color:#d2a8ff">0%埋伏阈值 (bp)</label>
+          <input id="q_makerOpenBp" type="number" step="0.5" min="2" placeholder="4.5" style="border-color:#5b3b96">
+        </div>
+        <div class="field">
+          <label for="q_makerMinNetBp" style="color:#d2a8ff">埋伏最低净利 (bp)</label>
+          <input id="q_makerMinNetBp" type="number" step="0.5" min="1" placeholder="3.5" style="border-color:#5b3b96">
+        </div>
+        <div class="field">
+          <label for="q_makerWaitSec" style="color:#d2a8ff">埋伏等待 (秒)</label>
+          <input id="q_makerWaitSec" type="number" step="0.5" min="0.8" max="10" placeholder="5.5" style="border-color:#5b3b96">
+        </div>
+      </div>
+      <div class="calc-box">
+        <div>
+          <div class="s">计算单边仓位（每腿）</div>
+          <div class="calc-main" id="q_notional">—</div>
+        </div>
+        <div class="calc-sub" id="q_preview">—</div>
+      </div>
+      <div class="warn-txt" id="q_warn"></div>
+      <div class="param-foot">
+        <div class="row">
+          <button id="save" class="btn-primary" type="button">保存参数并生效</button>
+          <label class="row s" style="cursor:pointer;color:#d2a8ff;font-weight:600" title="v5.0：Aster(27ms GTX 0%费) 与 Arcus(75ms ALO 0%费) 提前埋伏挂单 + Lighter(0%费) 秒锁对冲（4腿0手续费！QQQ/SPY自动半阈值）"><input id="q_dualTrack" type="checkbox"> v5.0·三所0%埋伏(Aster/Arcus→LT)</label>
+          <label class="row s" style="opacity:.45;pointer-events:none;color:var(--mu)" title="v5.0 已彻底禁用 Hyperliquid 下单，HL 余额不计入亏损熔断"><input id="q_hlAloFirst" type="checkbox" disabled> HL已禁用下单</label>
+          <label class="row s" style="cursor:pointer;color:var(--tx)"><input id="q_weekendPause" type="checkbox" checked> 周末暂停</label>
+        </div>
+        <span id="cmsg" class="s"></span>
+      </div>
+      <details>
+        <summary>三段动态出场、高级风控与费率参数</summary>
+        <div class="adv-grid" id="advCfg"></div>
+        <div class="row" style="margin-top:10px;padding-top:8px;border-top:1px solid #1c2433">
+          <label class="s">三所活跃亏损上限 U <input id="lossLimit" type="number" min="0" step="0.5" style="width:86px;background:#090d14;color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:4px 6px"></label>
+          <button id="lossSave" class="btn-sm" type="button">保存止损线</button>
+          <button id="lossReset" class="btn-sm" type="button">重置基线</button>
+          <span id="lossMsg" class="s"></span>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <div class="wallets" id="walletCards"></div>
+
+  <div class="card" id="activePosCard" style="margin-top:12px;display:none">
+    <h2><span>当前在途持仓明细（真实价格 · 两腿盈亏 · 止盈进度一目了然）</span><span class="s" id="activePosMeta">—</span></h2>
+    <div class="tw">
+      <table>
+        <thead><tr>
+          <th>币种 / 状态 / 已持</th><th>两腿真实价格（开仓价 → 现价 & 单腿盈亏）</th><th style="text-align:left">怎么才算赚钱（白话）</th><th>当前合计净盈亏</th><th style="text-align:left;min-width:210px">离自动止盈还差多少</th>
+        </tr></thead>
+        <tbody id="activePosRows"></tbody>
+      </table>
+    </div>
+    <div class="s" style="margin-top:6px">小提示：1 bp = 万分之一（0.01%），192U 仓位下 1 bp ≈ 0.019 U；只要「当前合计净盈亏」为正绿字且达到右侧止盈目标，机器人就会自动双腿平仓落袋。</div>
+  </div>
+
+  <div class="card" style="margin-top:12px;padding:12px 16px">
+    <h2 style="margin-bottom:9px">
+      <span>全链路执行耗时 & 滑点分位数监控（P50 / P90 / P95）</span>
+      <span class="s" id="perfVenues">等待首笔实盘采样…</span>
+    </h2>
+    <div class="perf-grid" id="perfGrid"></div>
+  </div>
+
+  <div class="mid">
+    <div class="card">
+      <h2>
+        <span>多标的实时扫描（Arcus、Lighter、Aster）</span>
+        <span class="row">
+          <span class="s" id="scanMeta">—</span>
+          <button id="symAll" class="btn-sm" type="button">全选</button>
+          <button id="symNone" class="btn-sm" type="button">全不选</button>
+        </span>
+      </h2>
+      <div class="tw">
+        <table>
+          <thead><tr>
+            <th>启用</th><th>币种</th><th>所在线</th><th>最优跨所对</th><th>方向</th><th>VWAP偏离</th><th>往返费</th><th>扣费净偏离</th><th>深度</th><th>状态</th>
+          </tr></thead>
+          <tbody id="scanRows"><tr><td colspan="10" class="s">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span id="chartTitle">价差与 2 小时中位数曲线</span><span id="lockSummary" class="s"></span></h2>
+      <div class="chartbox"><canvas id="ch"></canvas></div>
+      <div class="s" style="margin-top:8px">说明：10秒粒度采样，曲线自动跟随当前持仓币种或全市场最优机会币种；持仓超 30m 自动切换实时 2h 动态中位数防基差漂移锁仓。</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:12px">
+    <h2>
+      <span>多标的实盘成交记录 <span class="s" id="trackSplitStat" style="font-weight:400;margin-left:6px"></span></span>
+      <span class="row">
+        <button class="btn-tab active" id="fltAll" type="button">全部</button>
+        <button class="btn-tab" id="fltRecovery" type="button">异常开仓回补</button>
+        <button class="btn-tab" id="fltTaker" type="button">主轨·吃单</button>
+        <button class="btn-tab" id="fltMaker" type="button">双轨制·挂单</button>
+      </span>
+    </h2>
+    <div class="tw">
+      <table>
+        <thead><tr>
+          <th>#</th><th>时间(北京)</th><th>来源 / 备注</th><th>币种 / 配对 / 方向</th><th>持仓</th><th>双腿耗时</th><th>入场 bp</th><th>出场 bp</th><th>滑点 bp</th><th>收益 bp</th><th>已对账净盈亏 U</th><th>三所总权益复核</th><th>策略估算 U（非实盘结算）</th><th>手续费 U（回补为实收）</th><th>出场原因</th>
+        </tr></thead>
+        <tbody id="tb"><tr><td colspan="15" class="s">暂无实盘成交</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:12px">
+    <h2>开仓回补明细 <span class="s" id="recoveryCount"></span></h2>
+    <div class="tw"><table>
+      <thead><tr><th>时间（北京）</th><th>标的</th><th>首腿成交</th><th>回补成交</th>
+      <th>已核实净额 U</th><th>估算净额 U</th><th>估算手续费 U</th><th>原因</th></tr></thead>
+      <tbody id="recoveryRows"></tbody>
+    </table></div>
+  </div>
+  <div style="margin-top:12px">
+    <div class="card" style="padding:10px 16px">
+      <details style="margin:0;border:0;padding:0">
+        <summary>运行日志 & 控制令牌设置（点击展开）</summary>
+        <div class="row" style="margin-top:10px">
+          <span class="s">访问令牌</span>
+          <input id="tok" type="password" placeholder="如未自动带入可粘贴 X-Token" style="background:#090d14;color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:5px 8px;width:240px">
+          <button id="tokSave" class="btn-sm" type="button">保存令牌</button>
+          <span id="stopFeedback" class="s"></span>
+        </div>
+        <div class="tw" style="max-height:260px;overflow-y:auto">
+          <table><thead><tr><th>时间</th><th>类型</th><th>日志内容</th></tr></thead><tbody id="ol"></tbody></table>
+        </div>
+      </details>
+    </div>
+  </div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const sg=(x,d=1)=>x==null||!isFinite(Number(x))?"—":(Number(x)>0?"+":"")+Number(x).toFixed(d);
+const f2=x=>x==null||!isFinite(Number(x))?"—":Number(x).toFixed(2);
+const cls=x=>Number(x)>0?"pos":Number(x)<0?"neg":"";
+const bj=t=>t?new Date(t).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false}):"—";
+const dur=ms=>{if(ms==null||!isFinite(ms))return"—";const s=Math.max(0,Math.round(ms/1000));if(s<60)return s+"秒";const m=Math.round(s/60);return m<60?m+"分":Math.floor(m/60)+"h"+(m%60?m%60+"m":"")};
+
+const ADV_META=[
+  ["trailBp","过零回撤止盈 (bp)"],["trailHoldSec","过零滞留上限 (秒)"],["aloWaitSec","HL ALO等待 (秒)"],
+  ["quickHoldSec","极速止盈窗口 (秒)"],["quickTpBp","极速止盈净利 (bp)"],["minProfitBp","开仓最低净利 (bp)"],
+  ["dynMedMin","切换动态锚点 (分)"],["dynMinBp","动态锚点最低 (bp)"],["tpPct","大偏离收敛 (%)"],
+  ["tpMinBp","收敛最低净利 (bp)"],["softExitMin","首次下调目标 (分钟，第二档为两倍时长)"],["softMinProfitBp","首档净目标 (bp，第二档减半)"],
+  ["maxHoldMin","硬性最长持仓 (分)"],["stopBp","单笔止损 (bp)"],["slipCapBp","首腿滑点上限 (bp)"],
+  ["confirmSec","信号确认 (秒)"],["minHoldSec","最短持仓 (秒)"],["cooldownSec","平仓冷却 (秒)"],
+  ["unlockSec","回落稳定解锁 (秒)"],["medMin","中位数窗口 (分)"],["feeArcus","Arcus 吃单费 (%)"],
+  ["feeXyz","HL xyz 吃单费 (%)"],["feeIo","HL io 吃单费 (%)"],["feeLt","Lighter 吃单费 (%)"],["feeAster","Aster 吃单费 (%)"]
+];
+
+let tok = localStorage.getItem("anthbot.tok") || "";
+$("tok").value = tok;
+let lastState = null, cfgInit = false, advInit = false, tradeFilter = "all";
+
+async function api(path, body){
+  const r = await fetch(path, {
+    method: body ? "POST" : "GET",
+    cache: "no-store",
+    credentials: "same-origin",
+    headers: {"Content-Type":"application/json","X-Token":tok},
+    body: body ? JSON.stringify(body) : undefined
+  });
+  if (r.status === 401) throw new Error("令牌未验证");
+  let d;
+  try{ d = await r.json(); } catch(_){ throw new Error("HTTP "+r.status); }
+  if (!r.ok || d.ok === false) throw new Error(d.err || d.error || d.detail || ("HTTP "+r.status));
+  return d;
+}
+
+function buildAdv(){
+  if (advInit) return; advInit = true;
+  $("advCfg").innerHTML = ADV_META.map(([k,lb])=>`<div class="field"><label for="a_${k}">${lb}</label><input id="a_${k}" type="number" step="any"></div>`).join("");
+}
+
+function updPreview(){
+  const m = Math.max(0, Number($("q_margin").value)||0);
+  const lv = Math.max(1, Math.min(10, Math.round(Number($("q_lev").value)||1)));
+  const ob = Number($("q_openBp").value)||0;
+  const mob = Number($("q_maxOpenBp").value)||500;
+  const mc = Math.max(1, Math.min(8, Math.round(Number($("q_maxConcurrent").value)||3)));
+  const mu = Math.max(15, Math.min(85, Number($("q_maxUtilPct").value)||65));
+  const mob2 = Number($("q_makerOpenBp").value)||14;
+  const n = m * lv;
+  $("q_notional").textContent = `${n.toFixed(0)} U（双边 ${(n*2).toFixed(0)} U）`;
+  $("q_preview").textContent = `最多 ${mc} 仓 · 占比 ≤ ${mu}% ｜ 主轨 ${ob}–${mob}bp ｜ 双轨挂单 ≥${mob2}bp`;
+  const eqs = (lastState?.wallets||[]).map(w=>w.equity).filter(x=>x!=null&&isFinite(x)&&x>0);
+  const minEq = eqs.length ? Math.min(...eqs) : Infinity;
+  const capU = isFinite(minEq) ? minEq * (mu / 100) : Infinity;
+  $("q_warn").textContent = (isFinite(capU) && m > capU)
+    ? `ℹ️ 单笔保证金 ${m}U 高于最低交易所 ${mu}% 上限 (${capU.toFixed(1)}U)，开仓时将自动按上限缩放保护`
+    : "";
+}
+["q_openBp","q_maxOpenBp","q_margin","q_lev","q_maxConcurrent","q_maxUtilPct","q_makerOpenBp","q_makerMinNetBp","q_makerWaitSec"].forEach(id => $(id).addEventListener("input", updPreview));
+
+function drawChart(series, openBp, medMin){
+  const cv = $("ch"), ctx = cv.getContext("2d");
+  const w = cv.clientWidth || 440, h = cv.clientHeight || 320;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (cv.width !== Math.round(w*dpr) || cv.height !== Math.round(h*dpr)){ cv.width=Math.round(w*dpr); cv.height=Math.round(h*dpr); }
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,w,h);
+  if (!series || series.length < 2){
+    ctx.fillStyle="#8b949e"; ctx.font="12px sans-serif"; ctx.fillText("多标的价差曲线累积中（10秒粒度采样）…", 16, h/2); return;
+  }
+  const winMs = Math.max(3, Number(medMin || 120)) * 60_000;
+  let left = 0;
+  const meds = series.map((pt, i) => {
+    const loT = pt[0] - winMs;
+    while (left < i && series[left][0] < loT) left++;
+    const sl = [];
+    for (let j = left; j <= i; j++) sl.push(series[j][1]);
+    sl.sort((a,b)=>a-b);
+    return sl[sl.length>>1];
+  });
+  const ys = [...series.map(p=>p[1]), ...meds, ...meds.map(m=>m+openBp), ...meds.map(m=>m-openBp)];
+  let mn = Math.min(...ys), mx = Math.max(...ys);
+  const pad = Math.max(5, (mx - mn) * 0.12); mn -= pad; mx += pad;
+  const P = {l:44,r:10,t:12,b:22}, pw = w - P.l - P.r, ph = h - P.t - P.b;
+  const X = i => P.l + (i / (series.length - 1)) * pw;
+  const Y = v => P.t + (1 - (v - mn) / Math.max(1e-6, mx - mn)) * ph;
+
+  ctx.strokeStyle="#1c2433"; ctx.lineWidth=1; ctx.fillStyle="#8b949e"; ctx.font="11px sans-serif";
+  for (let k=0;k<=3;k++){
+    const v = mn + (mx - mn) * k / 3, y = Y(v);
+    ctx.beginPath(); ctx.moveTo(P.l, y); ctx.lineTo(w-P.r, y); ctx.stroke();
+    ctx.fillText(v.toFixed(0)+"bp", 4, y+4);
+  }
+  const line = (arr, col, dash=[]) => {
+    ctx.save(); ctx.strokeStyle=col; ctx.lineWidth=dash.length?1:1.6; ctx.setLineDash(dash);
+    ctx.beginPath(); arr.forEach((v,i)=>i?ctx.lineTo(X(i),Y(v)):ctx.moveTo(X(i),Y(v))); ctx.stroke(); ctx.restore();
+  };
+  line(meds.map(m=>m+openBp), "rgba(248,81,73,.45)", [4,4]);
+  line(meds.map(m=>m-openBp), "rgba(63,185,80,.45)", [4,4]);
+  line(meds, "#d29922");
+  line(series.map(p=>p[1]), "#58a6ff");
+}
+
+function statusTag(st){
+  if (st.startsWith("风控锁") || st.startsWith("对冲冷却")) return `<span class="tag tag-r">${st}</span>`;
+  if (st.startsWith("回落观察") || st.startsWith("退避") || st.startsWith("平仓冷却") || st === "盘外限价带" || st === "深度不足" || st === "占比已满") return `<span class="tag tag-y">${st}</span>`;
+  if (st === "达到开仓") return `<span class="tag tag-g">${st}</span>`;
+  if (st === "双轨挂单") return `<span class="tag tag-p">${st}</span>`;
+  if (st === "持仓中") return `<span class="tag tag-b">${st}</span>`;
+  return `<span class="tag tag-m">${st}</span>`;
+}
+
+function summarizePnl(trades, field) {
+  let total = 0, count = 0, wins = 0, losses = 0;
+  for (const trade of trades) {
+    const raw = trade[field];
+    if (typeof raw !== "number" && !(typeof raw === "string" && raw.trim())) continue;
+    const value = Number(raw);
+    if (!Number.isFinite(value)) continue;
+    total += value;
+    count++;
+    if (value > 0) wins++;
+    if (value < 0) losses++;
+  }
+  return { total, count, wins, losses };
+}
+
+
+function summarizeExchangeLedger(trades) {
+  let nanos = 0, count = 0, wins = 0, losses = 0;
+  for (const row of trades) {
+    const amount = row.pnlVerifiedNano;
+    if (!Number.isSafeInteger(amount)) continue;
+    nanos += amount; count++;
+    if (amount > 0) wins++;
+    if (amount < 0) losses++;
+  }
+  return {total: nanos / 1e9, count, wins, losses};
+}
+function equityReviewCell(row) {
+  const r = row.equityReview || {};
+  const label = {historical:"缺历史快照", waiting:"等空仓快照", coverage:"区间记录不全",
+                 recovery:"区间含开仓回补", ledgerPending:"等交易所账单"}[r.status];
+  if (label || !r.status) return '<td class="s">'+(label || "等权益快照")+'</td>';
+  const group = r.count > 1 ? r.count+" 笔合计" : "单笔";
+  const v = n => sg(n/1e9, 6)+" U";
+  const explanation = group+" · 权益变动 "+v(r.deltaNano)+" · 账单 "+v(r.ledgerNano)+" · 差额 "+v(r.gapNano);
+  const mismatch = r.status === "difference";
+  return '<td class="'+(mismatch ? "yel" : "s")+'" title="'+explanation+'">'+
+    (mismatch ? group+"差异 "+v(r.gapNano) : group+"吻合")+'</td>';
+}
+function billRows(trades, recoveries, pending, filter) {
+  const list = [];
+  trades.forEach((r, i) => {
+    if (filter === "all" || filter === r.track)
+      list.push({r, index:i+1, time:r.t, recovery:false});
+  });
+  if (filter === "all" || filter === "recovery") {
+    const history = [...recoveries];
+    if (pending && !history.some(r => r.id === pending.id)) history.push(pending);
+    for (const r of history)
+      list.push({r, time:r.resolvedAt || r.t, recovery:true});
+  }
+  return list.sort((a,b) => b.time-a.time).slice(0,50);
+}
+function recoveryBillRow(r) {
+  const tr = document.createElement("tr");
+  const cell = (text, span=1, style="s") => {
+    const td=tr.insertCell();
+    td.textContent=text;
+    td.colSpan=span;
+    td.className=style;
+    return td;
+  };
+  const confirmed=Number.isSafeInteger(r.pnlVerifiedNano);
+  const u = n => (n/1e9).toFixed(6)+" U";
+  const amount = (phase, field) => {
+    const n=r.recoverySettlement?.[field];
+    if (Number.isSafeInteger(n)) return u(n);
+    const orders=r[phase] || [];
+    if (orders.some(o => !o.quantityConfirmed || (o.filled>0 && !(o.avgPx>0 && o.priceConfirmed))))
+      return "待回执";
+    return orders.reduce((sum,o)=>sum+(o.filled>0 ? o.filled*o.avgPx : 0),0).toFixed(6)+" U（回执）";
+  };
+  const venues=new Set((r.opening || []).filter(o=>o.filled>0).map(o=>o.venue));
+  const finished=r.flatVerified===true && r.phase==="closed";
+  cell("回补").title=r.id;
+  cell(bj(r.resolvedAt || r.t));
+  cell((venues.size===1 ? "单腿回补" : "开仓回补")+" · "+(finished ? "已归零" : "处理中"),1,"yel");
+  cell(r.sym+" · "+r.pk);
+  cell("开仓成交额 "+amount("opening","openingNano")+" ｜ 回补成交额 "+amount("closing","closingNano"),6);
+  cell(confirmed ? sg(r.pnlVerifiedNano/1e9,6) : (finished ? "待核账" : "待结算"),1,confirmed ? cls(r.pnlVerifiedNano) : "s");
+  cell("—");
+  cell(Number.isFinite(r.u) ? sg(r.u,6) : "—");
+  cell(Number.isSafeInteger(r.recoverySettlement?.feeNano) ? u(r.recoverySettlement.feeNano) : "待核账");
+  cell(r.reason || "—");
+  return tr.outerHTML;
+}
+function verifiedCell(row) {
+  if (Number.isSafeInteger(row.pnlLedgerBeforeReviewNano)) return '<td class="yel">'+sg(row.pnlLedgerBeforeReviewNano/1e9,6)+'（待复查）</td>';
+  if (!Number.isSafeInteger(row.pnlVerifiedNano)) return '<td class="s">待核对</td>';
+  const value = row.pnlVerifiedNano / 1e9;
+  const stamp = row.ledgerLastVerifiedAt;
+  return '<td class="'+cls(value)+'">'+sg(value,6)+(stamp ? '<br><small>上次核实 '+bj(stamp)+'</small>' : '')+'</td>';
+}
+function trackPnlText(label, trades) {
+  const pnl = summarizeExchangeLedger(trades);
+  const value = pnl.count ? sg(pnl.total,6)+' U' : '—';
+  return label+' '+value+'（已对账 '+pnl.count+'/'+trades.length+'）';
+}
+
+function trackBadge(tr, lbl, note){
+  const isM = tr === "maker";
+  const text = lbl || (isM ? "双轨制·挂单" : "主轨·吃单");
+  const tip = note ? ` title="${String(note).replace(/"/g,"&quot;")}"` : "";
+  const sub = note ? `<div class="s" style="font-size:10.5px;margin-top:2px;white-space:normal;max-width:200px">${note}</div>` : "";
+  return `<span class="tag ${isM ? "tag-p" : "tag-m"}"${tip}>${text}</span>${sub}`;
+}
+
+function fmtPctBundle(b, unit="ms", signed=false){
+  if (!b || !b.n) return `<span class="s">暂无样本 (n=0)</span>`;
+  const f = v => v == null ? "—" : (signed ? sg(v, 1) : Math.round(v)) + unit;
+  return `${f(b.p50)} / ${f(b.p90)} / <span class="yel">${f(b.p95)}</span>`;
+}
+
+async function toggleSymbol(sym, checked){
+  if (!lastState) return;
+  const cur = new Set(lastState.cfg?.enabledSymbols || lastState.symbols || []);
+  if (checked) cur.add(sym); else cur.delete(sym);
+  try{
+    await api("/api/cfg", {enabledSymbols: Array.from(cur)});
+    loop();
+  } catch(e){ alert("切换币种失败: " + e.message); loop(); }
+}
+window.toggleSymbol = toggleSymbol;
+
+function draw(d){
+  lastState = d; buildAdv();
+  const L = d.live || {}, c = d.cfg || {}, loss = d.loss || {}, pf = d.perf || {};
+  const isLive = d.mode === "live";
+  const enCnt = (c.enabledSymbols || []).length;
+  const totCnt = (d.symbols || []).length;
+
+  const dualOn = Boolean(d.dualTrack ?? (Number(c.dualTrack ?? 0) >= 0.5));
+  const qt = d.quoting;
+  $("statusPill").className = "pill " + (isLive ? "live" : "stop");
+  $("statusDot").className = "dot " + (isLive && !L.stale ? "on" : "off");
+  $("statusTxt").textContent = isLive ? "多标的实盘运行中" : "已停止新开仓";
+  if (dualOn){
+    $("dualPill").style.display = "inline-flex";
+    $("dualPill").textContent = qt
+      ? `双轨挂单中: ${qt.sym} ${qt.venue} ${qt.side}@${qt.px}`
+      : `双轨制 ON · 挂单≥${c.makerOpenBp ?? 9.5}bp`;
+  } else {
+    $("dualPill").style.display = "none";
+  }
+  $("healthTxt").textContent = `${d.engine || "v4.2"} ｜ 启用 ${enCnt}/${totCnt} 币 ｜ 最多 ${d.maxConcurrent ?? c.maxConcurrent ?? 3} 仓 · 占比≤${d.maxUtilPct ?? c.maxUtilPct ?? 65}% ｜ ${d.venue?.lev ?? c.lev ?? 3}x`;
+  $("mLive").classList.toggle("active", isLive); $("mLive").disabled = isLive;
+  $("mLive").textContent = isLive ? "实盘运行中" : "开启实盘";
+  $("mStop").classList.toggle("active", d.mode === "stopped"); $("mStop").disabled = (d.mode === "stopped");
+  $("mStop").textContent = d.mode === "stopped" ? "已停止开仓" : "停止新开仓";
+  $("syncTime").textContent = "刷新于 " + bj(Date.now());
+
+  if (d.alert){ $("alertBar").style.display="block"; $("alertBar").textContent="⚠️ "+d.alert; }
+  else { $("alertBar").style.display="none"; }
+
+  const openBp = Number(c.openBp || 12);
+  $("bestPairLbl").textContent = L.pair ? `最优：${L.pair}` : "当前最优机会";
+  $("spr").textContent = `${sg(L.spread)} / ${sg(L.med)} bp`;
+  $("sigBadge").textContent = L.signal || "观望";
+  $("dev").textContent = `有效偏离 ${sg(L.dev)}bp（开仓 ${openBp}bp）｜ 净偏离 ${sg(L.netDev)}bp`;
+  const pct = Math.max(0, Math.min(100, Math.max(0, Number(L.dev||0)) / Math.max(1, openBp) * 100));
+  $("trigFill").style.width = pct.toFixed(1) + "%";
+  $("trigFill").style.background = pct >= 100 ? "var(--g)" : "var(--b)";
+
+  const liveTrades = (d.trades || []).filter(r => r.live);
+  const verified = summarizeExchangeLedger(liveTrades);
+  const pendingTrades = liveTrades.length - verified.count;
+  const vol = liveTrades.reduce((a,r)=>a + (Number(r.vol) || 0), 0);
+  $("netPnl").textContent = verified.count ? sg(verified.total,6) + " U" : "—";
+  $("netPnl").className = verified.count ? "v " + cls(verified.total) : "v";
+  $("wrTxt").textContent = verified.count ? '已对账胜率 '+(verified.wins/verified.count*100).toFixed(0)+'%' : "尚无已对账记录";
+  const flat = verified.count - verified.wins - verified.losses;
+  const outcomes = ['已对账 '+verified.count+'/'+liveTrades.length, '胜 '+verified.wins, '负 '+verified.losses];
+  if (flat) outcomes.push('持平 '+flat);
+  if (pendingTrades) outcomes.push('待核对 '+pendingTrades);
+  $("tradeMeta").textContent = outcomes.join(' / ')+' ｜ 成交额 '+f2(vol)+' U';
+  $("balanceSample").textContent = '只汇总已核对的成交、手续费和资金费；待核对不计入净盈亏或胜率。';
+  const recoveries = d.recoveries || [];
+  const recoveryBody = $("recoveryRows");
+  recoveryBody.replaceChildren();
+  $("recoveryCount").textContent = recoveries.length+" 笔";
+  const executions = orders => (orders || []).filter(o => o.filled > 0).map(o =>
+    o.venue+" "+(o.isBuy ? "买 " : "卖 ")+o.filled+" @ "+(o.avgPx ?? "待核价")).join(" / ") || "无成交";
+  for (const r of [...recoveries].reverse()) {
+    const tr = recoveryBody.insertRow();
+    const confirmed = Number.isSafeInteger(r.pnlVerifiedNano) ? sg(r.pnlVerifiedNano/1e9,6) : "待核对";
+    const estimate = Number.isFinite(r.u) ? sg(r.u,6) : "缺少完整回执";
+    const fees = Number.isFinite(r.estimatedFees) ? r.estimatedFees.toFixed(6) : "—";
+    for (const cell of [bj(r.t),r.sym,executions(r.opening),executions(r.closing),confirmed,estimate,fees,r.reason]) {
+      tr.insertCell().textContent = cell ?? "—";
+    }
+  }
+  const paid = summarizeExchangeLedger(recoveries);
+  const totalNet = verified.total + paid.total;
+  if (verified.count + paid.count) {
+    $("netPnl").textContent = sg(totalNet, 6)+" U";
+    $("netPnl").className = "v "+cls(totalNet);
+  }
+  if (verified.count) $("wrTxt").textContent = "已核实配对单胜率 "+(verified.wins/verified.count*100).toFixed(0)+"%";
+  $("balanceSample").textContent = "配对平仓 "+sg(verified.total,6)+" U ｜ 开仓回补 "+sg(paid.total,6)+
+    " U（已核实 "+paid.count+"/"+recoveries.length+"） ｜ 合计只含已核实金额";
+  if (d.entryReconciliationPending) $("balanceSample").textContent += " ｜ 开仓回执核对中";
+  const eq = loss.equityTotal;
+  const nl = Number(loss.netLoss || 0), lim = Number(loss.limitUsd || 5);
+  const rem = Math.max(0, lim - nl);
+  $("totEq").textContent = f2(eq) + " U";
+  $("lossBadge").textContent = loss.triggered ? "已触发止损" : (loss.ready ? "三所活跃风控就绪(不含HL)" : "等待三所权益");
+  $("lossBadge").className = "s " + (loss.triggered ? "neg" : (loss.ready ? "pos" : "yel"));
+  $("lossSub").textContent = `三所净亏 ${f2(nl)} / 上限 ${f2(lim)} U ｜ 剩余缓冲 ${f2(rem)} U` + (loss.equityHl != null ? ` ｜ HL只读 ${f2(loss.equityHl)}U` : "");
+  const lpct = lim > 0 ? Math.max(0, Math.min(100, nl / lim * 100)) : 0;
+  $("lossFill").style.width = lpct.toFixed(1) + "%";
+  $("lossFill").style.background = lpct > 80 ? "var(--r)" : (lpct > 50 ? "var(--y)" : "var(--g)");
+  if (document.activeElement !== $("lossLimit") && loss.limitUsd != null) $("lossLimit").value = loss.limitUsd;
+
+  const ps = d.positions || (d.pos ? [d.pos] : []);
+  const maxC = Number(d.maxConcurrent ?? c.maxConcurrent ?? 3);
+  const openPos = d.openPositions || [];
+  if (ps.length){
+    $("posTag").textContent = `并发 ${ps.length} / ${maxC} 仓`;
+    $("posHead").textContent = sg(L.posU, 3) + " U";
+    $("posHead").className = "v " + cls(L.posU);
+    $("posDetail").innerHTML = ps.map(x => {
+      const mTag = x.track === "maker" ? `<span style="color:#d2a8ff;font-weight:600">[双轨制]</span> ` : "";
+      return `${mTag}${x.sym}(${x.a}×${x.b}) ${sg(x.liveU,3)}U · ${dur(Date.now()-x.t)}`;
+    }).join("<br>");
+    $("activePosCard").style.display = "block";
+    const mkCnt = ps.filter(x => x.track === "maker").length;
+    $("activePosMeta").textContent = `当前 ${ps.length}/${maxC} 仓` + (mkCnt ? `（含双轨制 ${mkCnt} 仓）` : "") + ` ｜ 合计估算浮盈 ${sg(L.posU, 3)} U`;
+    $("activePosRows").innerHTML = ps.map(x => {
+      const vName = v => ({arcus:"Arcus", lt:"Lighter", aster:"Aster", xyz:"HL-xyz", io:"HL-io"}[v] || v);
+      const aNm = vName(x.a), bNm = vName(x.b);
+      const buyA = (x.dir === "L");
+      const aAct = buyA ? `<span class="pos">买 ${aNm}</span>` : `<span class="neg">卖 ${aNm}</span>`;
+      const bAct = buyA ? `<span class="neg">卖 ${bNm}</span>` : `<span class="pos">买 ${bNm}</span>`;
+      const fmtP = p => (p == null ? "—" : Number(p).toFixed(2));
+      const aPnl = x.legAU == null ? "" : ` <b class="${cls(x.legAU)}">(${sg(x.legAU,3)}U)</b>`;
+      const bPnl = x.legBU == null ? "" : ` <b class="${cls(x.legBU,3)}">(${sg(x.legBU,3)}U)</b>`;
+      const priceHtml = `<div style="text-align:left;line-height:1.55;font-size:12px">
+        <div>${aAct}：开 <b>$${fmtP(x.pxA)}</b> → 现 <b>$${fmtP(x.curPxA)}</b>${aPnl}</div>
+        <div>${bAct}：开 <b>$${fmtP(x.pxB)}</b> → 现 <b>$${fmtP(x.curPxB)}</b>${bPnl}</div>
+      </div>`;
+      // Plain-Chinese profit condition + dollar spread delta
+      const openDiff = (x.pxA != null && x.pxB != null) ? (Number(x.pxA) - Number(x.pxB)) : null;
+      const curDiff = (x.curPxA != null && x.curPxB != null) ? (Number(x.curPxA) - Number(x.curPxB)) : null;
+      const plainRule = buyA
+        ? `<b>${aNm}</b> 相对 <b>${bNm}</b> 越贵越赚`
+        : `<b>${aNm}</b> 相对 <b>${bNm}</b> 越便宜越赚`;
+      const diffSub = (openDiff != null && curDiff != null)
+        ? `<div class="s">两所价差：开 ${sg(openDiff,2)}$ → 现 ${sg(curDiff,2)}$</div>`
+        : "";
+      const notl = Number(x.N || 0);
+      const liveU = Number(x.liveU || 0), liveBp = Number(x.liveBp || 0);
+      const pkU = (x.peakBp > -900) ? (notl * Number(x.peakBp) / 1e4) : null;
+      const tpBp = Number(x.tpBp ?? ((x.sym==="QQQ"||x.sym==="SPY") ? 3.0 : 6.0));
+      const tpU = Number(x.tpU ?? (notl * tpBp / 1e4));
+      const checked = Boolean(x.exitCheckReason);
+      const progressBp = checked ? x.exitCheckNetBp : liveBp;
+      const progressU = progressBp == null ? null : notl * progressBp / 1e4;
+      const remU = progressU == null ? null : Math.max(0, tpU - progressU);
+      const pct = progressBp != null && tpBp > 0 ? Math.max(0, Math.min(100, (progressBp / tpBp) * 100)) : 0;
+      const barCol = pct >= 100 ? "var(--g)" : (progressBp >= 0 ? "#388bfd" : "var(--r)");
+      const stCls = x.stage === "追踪锁利中" ? "tag-g" : (x.stage === "90分降档锁利" ? "tag-y" : "tag-b");
+      const tpDesc = x.closing ? "平仓核对中，等待两所成交与余仓确认"
+        : x.reconcileRequired ? "仓位待核对"
+        : checked ? (progressU == null
+          ? `净目标 +${tpBp.toFixed(2)} bp · 等待两所最新可成交深度`
+          : `预计可平净收益 <b>${sg(progressU,4)} U</b> · 目标 +${tpBp.toFixed(2)} bp · ${pct >= 100 ? "已达目标，正在复核" : "还差 " + remU.toFixed(4) + " U"}`)
+        : x.stage === "追踪锁利中"
+        ? `已激活追踪！回落至 <b>+${tpU.toFixed(3)}U (+${tpBp.toFixed(1)}bp)</b> 落袋`
+        : (x.stage === "90分降档锁利"
+          ? `满90分降档：赚到 <b>+${tpU.toFixed(3)}U (+${tpBp.toFixed(1)}bp)</b> 立刻平仓`
+          : `赚到 <b>+${tpU.toFixed(3)}U (+${tpBp.toFixed(1)}bp)</b> 激活止盈 · 还差 <b>+${remU.toFixed(3)}U</b>`);
+      return `<tr class="row-pos">
+        <td style="text-align:left">
+          <div><b style="font-size:14px">${x.sym}</b> <span class="s">· ${x.qty}股 (~${notl.toFixed(0)}U/腿)</span></div>
+          <div style="margin-top:4px;display:flex;gap:5px;align-items:center;flex-wrap:wrap">
+            <span class="tag ${stCls}">${x.stage || "等待止盈"}</span>
+            <span class="s">已持 ${dur(Date.now()-x.t)}</span>
+          </div>
+        </td>
+        <td style="text-align:left">${priceHtml}</td>
+        <td style="text-align:left"><div style="font-size:12.5px">${plainRule}</div>${diffSub}</td>
+        <td>
+          <div class="${cls(liveU)}" style="font-size:15px"><b>${sg(liveU,4)} U</b></div>
+          <div class="s">${sg(liveBp,1)}bp${pkU!=null ? ` · 曾最高 ${sg(pkU,3)}U` : ""}</div>
+        </td>
+        <td style="text-align:left">
+          <div style="font-size:12px;margin-bottom:5px">${tpDesc}</div>
+          <div class="bar" style="height:7px"><i style="width:${pct.toFixed(1)}%;background:${barCol}"></i></div>
+        </td>
+      </tr>`;
+    }).join("");
+  } else {
+    $("activePosCard").style.display = "none";
+    const flat = openPos.length === 0 && (d.wallets||[]).every(w => w.equity != null);
+    $("posTag").textContent = flat ? `0 / ${maxC} 仓` : (openPos.length ? "有持仓" : "核验中");
+    $("posHead").textContent = flat ? "四所空仓待机" : (openPos.length ? `发现 ${openPos.length} 笔链上仓位` : "待刷新持仓");
+    $("posHead").className = "v " + (flat ? "pos" : (openPos.length ? "neg" : "yel"));
+    $("posDetail").textContent = flat ? `Arcus / Hyperliquid / Lighter / Aster 全部 ${totCnt || 12} 币种持仓为 0` : openPos.map(x=>`${x.sym}/${x.vid}:${x.qty}`).join(" ｜ ");
+  }
+
+  if (!cfgInit && c.openBp != null){
+    cfgInit = true;
+    $("q_openBp").value = c.openBp;
+    $("q_maxOpenBp").value = c.maxOpenBp ?? 500;
+    $("q_margin").value = c.margin;
+    $("q_lev").value = c.lev || 3;
+    $("q_maxConcurrent").value = c.maxConcurrent ?? 3;
+    $("q_maxUtilPct").value = c.maxUtilPct ?? 65;
+    $("q_makerOpenBp").value = c.makerOpenBp ?? 14;
+    $("q_makerMinNetBp").value = c.makerMinNetBp ?? 7;
+    $("q_makerWaitSec").value = c.makerWaitSec ?? 2.2;
+    $("q_dualTrack").checked = Number(c.dualTrack ?? 0) >= 0.5;
+    $("q_hlAloFirst").checked = Number(c.hlAloFirst ?? 1) >= 0.5;
+    $("q_weekendPause").checked = Number(c.weekendPause ?? 1) >= 0.5;
+    ADV_META.forEach(([k])=>{ if ($("a_"+k) && c[k]!=null) $("a_"+k).value = c[k]; });
+  }
+  updPreview();
+
+  const ws = d.wallets || [];
+  $("walletCards").innerHTML = ws.map(w => {
+    const up = Number(w.utilPct ?? 0), cap = Number(w.maxUtilPct ?? c.maxUtilPct ?? 65);
+    const ratio = cap > 0 ? Math.min(100, up / cap * 100) : 0;
+    const ucol = up >= cap ? "var(--r)" : (ratio >= 75 ? "var(--y)" : "var(--g)");
+    return `
+    <div class="wcard">
+      <div class="wh">
+        <span><span class="dot ${w.online?"on":"off"}" style="margin-right:6px"></span>${w.label}</span>
+        <span class="s ${w.keyOk && w.wsConnected!==false?"pos":"yel"}">${w.keyOk?"API OK":"—"} · ${w.wsConnected===false?"WS重连":"WS在线"} ${w.feedsOnline}/${w.feedsTotal}</span>
+      </div>
+      <div class="wv">${f2(w.equity)} U <span class="s" style="font-weight:400">（可用 ${f2(w.avail)} U）</span></div>
+      <div class="ws">${w.feeNote} ｜ 持仓 ${w.posCount} 币 ｜ 占用 <b>${w.utilPct==null?"—":w.utilPct+"%"}</b> / ${cap}%</div>
+      <div class="bar"><i style="width:${ratio.toFixed(1)}%;background:${ucol}"></i></div>
+    </div>`;
+  }).join("");
+
+  const pCards = [
+    ["首腿成交延迟", pf.leg1Ms, "ms", false],
+    ["对冲腿确认延迟", pf.hedgeMs, "ms", false],
+    ["双腿开仓总耗时", pf.openMs, "ms", false],
+    ["实盘总滑点分布", pf.slipBp, "bp", true],
+  ];
+  $("perfGrid").innerHTML = pCards.map(([lbl, b, u, sgn]) => `
+    <div class="pbox">
+      <div class="pk"><span>${lbl}</span><span>n=${b?.n||0}</span></div>
+      <div class="pv">${fmtPctBundle(b, u, sgn)}</div>
+    </div>`).join("");
+  const pv = pf.venues || {};
+  const vNames = [["arcus","Arcus"],["xyz","HL-xyz"],["io","HL-io"],["lt","Lighter"],["aster","Aster"]];
+  const vParts = vNames.map(([k, nm]) => pv[k]?.n ? `${nm} P50 ${Math.round(pv[k].p50)}ms / P95 ${Math.round(pv[k].p95)}ms (n=${pv[k].n})` : `${nm} —`);
+  $("perfVenues").textContent = vParts.join(" ｜ ");
+
+  const scan = d.scan || [];
+  const lockCnt = scan.filter(r => r.locked).length;
+  $("scanMeta").textContent = `已启用 ${enCnt}/${scan.length}` + (lockCnt ? ` ｜ ⚠️ 风控锁 ${lockCnt} 币` : "");
+  $("scanRows").innerHTML = scan.map(r => {
+    const rcls = r.status==="持仓中" ? "row-pos" : (r.locked ? "row-lock" : (r.status==="达到开仓" ? "row-hot" : (r.status==="双轨挂单" ? "row-maker" : (!r.enabled ? "row-off" : ""))));
+    return `<tr class="${rcls}">
+      <td><input type="checkbox" ${r.enabled?"checked":""} onchange="toggleSymbol('${r.sym}', this.checked)"></td>
+      <td><b>${r.sym}</b></td>
+      <td>${r.venuesOnline ?? 0}/${r.venuesTotal ?? 0}</td>
+      <td>${r.bestPair || "—"}</td>
+      <td>${r.dir || "—"}</td>
+      <td>${r.dev==null?"—":sg(r.dev)+"bp"}</td>
+      <td>${r.feeBp==null?"—":r.feeBp+"bp"}</td>
+      <td class="${cls(r.netDev)}"><b>${r.netDev==null?"—":sg(r.netDev)+"bp"}</b></td>
+      <td class="${r.depOk?"pos":"yel"}">${r.minDep ? "$"+Number(r.minDep).toFixed(0) : "—"}</td>
+      <td>${statusTag(r.status || "—")}</td>
+    </tr>`;
+  }).join("") || '<tr><td colspan="10" class="s">等待扫描…</td></tr>';
+
+  $("chartTitle").textContent = `价差曲线（${d.seriesPair || "NVDA:arcus_io"}）`;
+  $("lockSummary").textContent = lockCnt ? `⚠️ ${lockCnt} 个币触发 >${c.maxOpenBp??500}bp 锁` : `全部在 ≤${c.maxOpenBp??500}bp 正常区间`;
+  drawChart(d.series, openBp, c.medMin);
+
+  const mkTrades = liveTrades.filter(r => r.track === "maker");
+  const tkTrades = liveTrades.filter(r => r.track === "taker");
+  const unknownTrades = liveTrades.filter(r => r.track !== "maker" && r.track !== "taker");
+  const tracks = [trackPnlText("主轨", tkTrades), trackPnlText("双轨制", mkTrades)];
+  if (unknownTrades.length) tracks.push(trackPnlText("未分类", unknownTrades));
+  $("trackSplitStat").textContent = "已对账净盈亏 ｜ " + tracks.join(" ｜ ");
+  const rows = billRows(liveTrades, recoveries, d.pendingRecovery, tradeFilter);
+  $("tb").innerHTML = rows.length ? rows.map(({r,index,recovery})=>recovery ? recoveryBillRow(r) : `<tr>
+    <td>${index}</td><td>${bj(r.t)}</td>
+    <td style="text-align:left">${r.track === "maker" || r.track === "taker" ? trackBadge(r.track, r.trackLabel, r.note) : "未分类"}</td>
+    <td>${r.pair||""} ${r.dir||""}</td><td>${dur(r.hold)}</td>
+    <td>${r.openMs==null?"—":Math.round(r.openMs)+"ms"}</td>
+    <td>${sg(r.inS)}</td><td>${sg(r.outS)}</td><td class="${Number(r.slipBp||0)>2?"neg":""}">${r.slipBp==null?"—":sg(r.slipBp)}</td><td class="${cls(r.bp)}">${sg(r.bp)}</td>
+    ${verifiedCell(r)}${equityReviewCell(r)}<td class="s">${r.u==null?"—":sg(r.u,4)}</td><td class="s">${r.fees==null?"—":Number(r.fees).toFixed(4)}</td>
+    <td style="text-align:left">${r.reason||"—"}</td>
+  </tr>`).join("") : '<tr><td colspan="15" class="s">暂无该分类实盘成交</td></tr>';
+
+  const ol = [...(d.olog||[])].reverse().slice(0, 80);
+  $("ol").innerHTML = ol.map(e=>`<tr><td>${bj(e.t)}</td><td class="${e.kind==="err"?"neg":e.kind==="fill"?"pos":""}">${e.kind||""}</td><td style="text-align:left;white-space:normal">${e.msg||""}</td></tr>`).join("");
+}
+
+async function loop(){
+  try{ const d = await api("/api/state"); draw(d); }
+  catch(e){ $("statusPill").className="pill err"; $("statusTxt").textContent="连接异常"; $("alertBar").style.display="block"; $("alertBar").textContent=e.message; }
+}
+setInterval(loop, 1500); loop();
+window.addEventListener("resize", ()=>{ if(lastState) drawChart(lastState.series, lastState.cfg?.openBp||12, lastState.cfg?.medMin||120); });
+
+$("mLive").onclick = async () => {
+  if (!confirm("确认开启美股多标的跨所实盘自动套利？")) return;
+  try{ await api("/api/mode", {mode:"live"}); loop(); } catch(e){ alert(e.message); }
+};
+$("mStop").onclick = async () => {
+  try{ await api("/api/mode", {mode:"stopped"}); $("stopFeedback").textContent="已发送停止新开仓指令"; loop(); } catch(e){ alert(e.message); }
+};
+$("kill").onclick = async () => {
+  if (!confirm("确认一键全平所有币种持仓并停止机器人？")) return;
+  try{ await api("/api/kill", {}); loop(); } catch(e){ alert(e.message); }
+};
+$("symAll").onclick = async () => {
+  if (!lastState) return;
+  try{ await api("/api/cfg", {enabledSymbols: lastState.symbols || []}); loop(); } catch(e){ alert(e.message); }
+};
+$("symNone").onclick = async () => {
+  try{ await api("/api/cfg", {enabledSymbols: []}); loop(); } catch(e){ alert(e.message); }
+};
+function setTradeFilter(f){
+  tradeFilter = f;
+  $("fltAll").classList.toggle("active", f === "all");
+  $("fltTaker").classList.toggle("active", f === "taker");
+  $("fltRecovery").classList.toggle("active", f === "recovery");
+  $("fltMaker").classList.toggle("active", f === "maker");
+  $("fltMaker").classList.toggle("purp", f === "maker");
+  if (lastState) draw(lastState);
+}
+$("fltRecovery").onclick = () => setTradeFilter("recovery");
+$("fltAll").onclick = () => setTradeFilter("all");
+$("fltTaker").onclick = () => setTradeFilter("taker");
+$("fltMaker").onclick = () => setTradeFilter("maker");
+$("q_dualTrack").onchange = async () => {
+  const on = $("q_dualTrack").checked;
+  try{
+    await api("/api/cfg", {dualTrack: on ? 1 : 0});
+    $("cmsg").textContent = on ? "✅ 已开启双轨制·被动挂单（成交将自动标记分类）" : "✅ 已关闭双轨制，仅运行主轨吃单";
+    $("cmsg").className = "s pos";
+    loop();
+  } catch(e){ $("q_dualTrack").checked = !on; alert(e.message); }
+};
+$("q_hlAloFirst").onchange = async () => {
+  try{ await api("/api/cfg", {hlAloFirst: $("q_hlAloFirst").checked ? 1 : 0}); loop(); }
+  catch(e){ alert(e.message); }
+};
+$("q_weekendPause").onchange = async () => {
+  try{ await api("/api/cfg", {weekendPause: $("q_weekendPause").checked ? 1 : 0}); loop(); }
+  catch(e){ alert(e.message); }
+};
+$("save").onclick = async () => {
+  const m = Number($("q_margin").value), lv = Math.max(1, Math.min(10, Math.round(Number($("q_lev").value)||3)));
+  const ob = Number($("q_openBp").value), mob = Number($("q_maxOpenBp").value);
+  const mc = Math.max(1, Math.min(8, Math.round(Number($("q_maxConcurrent").value)||3)));
+  const mu = Math.max(15, Math.min(85, Number($("q_maxUtilPct").value)||65));
+  const mob2 = Number($("q_makerOpenBp").value), mnet = Number($("q_makerMinNetBp").value), mwait = Number($("q_makerWaitSec").value);
+  if (!isFinite(m) || m <= 0 || !isFinite(ob) || ob < 0 || !isFinite(mob) || mob <= ob || !isFinite(mob2) || mob2 < 4 || !isFinite(mnet) || mnet < 0 || !isFinite(mwait) || mwait < 0.6){
+    $("cmsg").textContent="参数无效（风控上限必须大于开仓阈值，双轨挂单阈值≥4bp）"; $("cmsg").className="s neg"; return;
+  }
+  const body = {openBp: ob, maxOpenBp: mob, margin: m, lev: lv, maxConcurrent: mc, maxUtilPct: mu, maxNotional: Number((m * lv).toFixed(2)), makerOpenBp: mob2, makerMinNetBp: mnet, makerWaitSec: mwait, dualTrack: $("q_dualTrack").checked ? 1 : 0, hlAloFirst: $("q_hlAloFirst").checked ? 1 : 0, weekendPause: $("q_weekendPause").checked ? 1 : 0};
+  ADV_META.forEach(([k])=>{ const el = $("a_"+k); if(el && el.value!=="") body[k] = Number(el.value); });
+  try{
+    const r = await api("/api/cfg", body);
+    $("cmsg").textContent = `✅ 已保存：单边 ${m}U×${lv}x=${r.notional ?? (m*lv)}U，主轨 ${ob}–${mob}bp / 双轨 ≥${mob2}bp(净≥${mnet}bp/${mwait}s)`;
+    $("cmsg").className = "s pos"; loop();
+  } catch(e){ $("cmsg").textContent = "❌ " + e.message; $("cmsg").className = "s neg"; }
+};
+$("lossSave").onclick = async () => {
+  const v = Number($("lossLimit").value);
+  if (!isFinite(v) || v <= 0){ $("lossMsg").textContent="请输入正数"; return; }
+  try{ await api("/api/loss-limit", {limitUsd: v}); $("lossMsg").textContent="✅ 已保存"; loop(); }
+  catch(e){ $("lossMsg").textContent="❌ "+e.message; }
+};
+$("lossReset").onclick = async () => {
+  if (!confirm("确认以当前四所实时总权益重新设定亏损基线？")) return;
+  try{ await api("/api/loss-baseline/reset", {confirm: true}); $("lossMsg").textContent="✅ 基线已重置"; loop(); }
+  catch(e){ $("lossMsg").textContent="❌ "+e.message; }
+};
+$("tokSave").onclick = () => {
+  tok = $("tok").value.trim(); localStorage.setItem("anthbot.tok", tok); loop();
+};
+</script>
+</body>
+</html>
