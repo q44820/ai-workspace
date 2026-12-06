@@ -675,6 +675,8 @@ function draw(d){
         : "";
       const notl = Number(x.N || 0);
       const liveU = Number(x.liveU || 0), liveBp = Number(x.liveBp || 0);
+      const fundU = Number(x.fundingU || 0);
+      const fundHtml = Math.abs(fundU) >= 0.0005 ? `<div class="${cls(fundU)}" style="font-size:11px">已结资金费 ${sg(fundU,4)}U</div>` : "";
       const pkU = (x.peakBp > -900) ? (notl * Number(x.peakBp) / 1e4) : null;
       const tpBp = Number(x.tpBp ?? ((x.sym==="QQQ"||x.sym==="SPY") ? 3.0 : 6.0));
       const tpU = Number(x.tpU ?? (notl * tpBp / 1e4));
@@ -708,6 +710,7 @@ function draw(d){
         <td>
           <div class="${cls(liveU)}" style="font-size:15px"><b>${sg(liveU,4)} U</b></div>
           <div class="s">${sg(liveBp,1)}bp${pkU!=null ? ` · 曾最高 ${sg(pkU,3)}U` : ""}</div>
+          ${fundHtml}
         </td>
         <td style="text-align:left">
           <div style="font-size:12px;margin-bottom:5px">${tpDesc}</div>

@@ -1933,6 +1933,69 @@ class MultiClients:
             return None
         return None
 
+    async def fetch_pos_funding(self, sym: str, vid: str, start_ms: int, end_ms: int | None = None) -> float:
+        """Read real settled funding payments (USD) for (sym, vid) since start_ms. Never raises."""
+        try:
+            if vid == "aster":
+                asym = (self.aster_spec.get(sym) or {}).get("symbol")
+                if not asym:
+                    return 0.0
+                params = {"symbol": asym, "incomeType": "FUNDING_FEE", "startTime": int(start_ms), "limit": 100}
+                if end_ms:
+                    params["endTime"] = int(end_ms)
+                code, rows = await self._aster_req("GET", "/fapi/v3/income", params)
+                if code == 200 and isinstance(rows, list):
+                    return round(sum(finite(r.get("income")) or 0.0 for r in rows), 6)
+            elif vid == "xyz" and HL_ADDR:
+                coin = (SYM_MAP.get(sym) or {}).get("xyz")
+                if not coin:
+                    return 0.0
+                payload = {"type": "userFunding", "user": HL_ADDR, "startTime": int(start_ms)}
+                if end_ms:
+                    payload["endTime"] = int(end_ms)
+                async with self.session().post(HL_INFO, json=payload) as resp:
+                    if resp.status == 200:
+                        rows = await resp.json()
+                        tot = 0.0
+                        for r in (rows or []):
+                            d = r.get("delta") or {}
+                            if d.get("coin") == coin:
+                                tot += finite(d.get("usdc")) or 0.0
+                        return round(tot, 6)
+            elif vid == "lt" and LT_ACCT:
+                mid = (SYM_MAP.get(sym) or {}).get("lt_id")
+                if mid is None:
+                    return 0.0
+                async with self.session().get(f"{LT_API}/positionFunding", params={"account_index": LT_ACCT, "market_id": mid, "limit": 50}) as resp:
+                    if resp.status == 200:
+                        rows = (await resp.json()).get("position_fundings") or []
+                        tot = 0.0
+                        for r in rows:
+                            ts = int(r.get("timestamp") or 0)
+                            if ts < 1e12:
+                                ts *= 1000
+                            if ts >= start_ms and (not end_ms or ts <= end_ms):
+                                tot += finite(r.get("change")) or 0.0
+                        return round(tot, 6)
+            elif vid == "arcus" and ARCUS_ADDR:
+                mid = (self.arc_spec.get(sym) or {}).get("id")
+                async with self.session().get(f"{ARCUS_REST}/v1/fundingPayments", params={"address": ARCUS_ADDR, "accountIndex": ARCUS_AI, "limit": 50}) as resp:
+                    if resp.status == 200:
+                        rows = (await resp.json()).get("fundingPayments") or []
+                        tot = 0.0
+                        for r in rows:
+                            if mid is not None and str(r.get("marketId")) != str(mid):
+                                continue
+                            ts = int(r.get("timestamp") or r.get("createdAt") or 0)
+                            if ts < 1e12:
+                                ts *= 1000
+                            if ts >= start_ms and (not end_ms or ts <= end_ms):
+                                tot += finite(r.get("payment", r.get("amount"))) or 0.0
+                        return round(tot, 6)
+        except Exception:
+            return 0.0
+        return 0.0
+
     async def order_arcus_alo(self, sym: str, qty: float, is_buy: bool, leg2: str, dir_: str, va: str, vb: str, ob: float, pre_pos: float, entry_med: float = 0.0, ref_leg2: float | None = None, wait_sec_override: float | None = None, require_dual_track: bool = False, reduce_only: bool = False, target_px_override: float | None = None):
         """Post-Only (ALO) Passive Maker on Arcus: 0ms speed-bump bypass + 0% Maker fee.
         Supports both opening traps (`target_px_override`) and zero-fee `reduce_only` exits.
@@ -3063,10 +3126,40 @@ async def auto_settle_pending_bills():
         pass
 
 
+async def refresh_positions_funding(force: bool = False):
+    """Low-frequency (10m) real funding ledger sync for open positions."""
+    if not S.positions:
+        return
+    now = now_ms()
+    changed = False
+    for p in list(S.positions):
+        if not force and (now - int(p.get("fundingAt") or 0) < 600_000):
+            continue
+        sym, va, vb = p.get("sym"), p.get("a"), p.get("b")
+        if not (sym and va and vb):
+            continue
+        try:
+            fa, fb = await asyncio.gather(
+                V.fetch_pos_funding(sym, va, int(p.get("t") or now)),
+                V.fetch_pos_funding(sym, vb, int(p.get("t") or now)),
+            )
+            tot_f = round(float(fa) + float(fb), 6)
+            p["fundingAU"] = round(float(fa), 6)
+            p["fundingBU"] = round(float(fb), 6)
+            p["fundingU"] = tot_f
+            p["fundingAt"] = now
+            changed = True
+        except Exception:
+            pass
+    if changed:
+        S.save_async()
+
+
 async def poll_balances():
     breach_streak = 0
     last_recon_try = 0.0
     last_bill_sweep = 0.0
+    last_fund_sync = 0.0
     while True:
         try:
             res = await V.read_all_accounts()
@@ -3076,6 +3169,9 @@ async def poll_balances():
             if V.ready and (time.time() - last_bill_sweep >= 15.0):
                 last_bill_sweep = time.time()
                 await auto_settle_pending_bills()
+            if V.ready and S.positions and (time.time() - last_fund_sync >= 600.0):
+                last_fund_sync = time.time()
+                asyncio.create_task(refresh_positions_funding())
             t = now_ms()
             eqs = {}
             all_ok = True
@@ -5107,6 +5203,22 @@ async def finish_close(p, journal):
     sym, va, vb = p["sym"], p["a"], p["b"]
     qty, notional = p["qty"], p["N"]
     fields = priced_close(p, journal)
+    # v7.6 Real Funding Settlement: query real funding paid/received during hold and include in final net PnL
+    fund_u = float(p.get("fundingU") or 0.0)
+    try:
+        fa_c, fb_c = await asyncio.wait_for(
+            asyncio.gather(
+                V.fetch_pos_funding(sym, va, int(p.get("t") or now_ms()), now_ms()),
+                V.fetch_pos_funding(sym, vb, int(p.get("t") or now_ms()), now_ms()),
+            ),
+            timeout=2.5,
+        )
+        fund_u = round(float(fa_c) + float(fb_c), 6)
+    except Exception:
+        pass
+    if fields.get("u") is not None and abs(fund_u) > 1e-8:
+        fields["u"] = round(float(fields["u"]) + fund_u, 4)
+        fields["fundingU"] = fund_u
     net = fields["u"]
     balance = None
     if len(S.positions) == 1 and not p.get("concurrent") and finite(p.get("preTot")) is not None and p["preTot"] > 0:
@@ -5583,7 +5695,8 @@ async def tick(t: int):
                 leg_b_u = -sa * p["qty"] * (ex_b - p["pxB"])
                 gross_u = leg_a_u + leg_b_u
                 fees_est = p["N"] * p["feeBp"] / 1e4
-                net_u = gross_u - fees_est
+                fund_u = float(p.get("fundingU") or 0.0)
+                net_u = gross_u - fees_est + fund_u
                 bp_net = net_u / max(1.0, p["N"]) * 1e4
 
                 has_lt_p = ("lt" in (va, vb))
@@ -5892,7 +6005,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v7.5-xyz-serial-first",
+        engine="equity-multi-v7.6-real-funding",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
