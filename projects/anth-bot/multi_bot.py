@@ -4427,11 +4427,12 @@ def inverted_exit_quote(p, books, venues, cfg, fee_pct, now, fresh_ms):
     exit_fees = 0.0
     reference = []
     for venue, buy, entry in ((va, p["dir"] == "S", p["pxA"]), (vb, p["dir"] == "L", p["pxB"])):
-        if not books.fresh(sym, venue, now, fresh_ms):
+        v_fresh = max(fresh_ms, 5000) if venue == "edgex" else fresh_ms
+        if not books.fresh(sym, venue, now, v_fresh):
             return None
         book = books.get(sym, venue)
         timestamp = finite(book.get("t"))
-        if timestamp is None or not 0 <= now - timestamp <= fresh_ms:
+        if timestamp is None or not 0 <= now - timestamp <= v_fresh:
             return None
         remaining = Decimal(str(quantity))
         marginal = None
@@ -4456,8 +4457,8 @@ def inverted_exit_quote(p, books, venues, cfg, fee_pct, now, fresh_ms):
                 return None
             factor = 10 ** digits
             worst = (math.ceil(raw * factor) if buy else math.floor(raw * factor)) / factor
-        elif venue in ("aster", "arcus"):
-            spec = (venues.aster_spec if venue == "aster" else venues.arc_spec).get(sym) or {}
+        elif venue in ("aster", "arcus", "edgex"):
+            spec = (venues.aster_spec if venue == "aster" else (venues.arc_spec if venue == "arcus" else venues.edgex_spec)).get(sym) or {}
             tick = finite(spec.get("tick"))
             if tick is None or tick <= 0:
                 return None
@@ -6005,7 +6006,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v7.6-real-funding",
+        engine="equity-multi-v7.7-edgex-exit-fix",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
