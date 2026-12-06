@@ -201,7 +201,7 @@ DEF_CFG = dict(
     maxNotional=192.0,
     maxConcurrent=3.0,
     maxUtilPct=80.0,
-    openBp=15.0,
+    openBp=22.5,
     maxOpenBp=500.0,
     unlockSec=10.0,
     medMin=180.0,
@@ -217,7 +217,7 @@ DEF_CFG = dict(
     slipCapBp=8.0,
     cooldownSec=8.0,
     confirmSec=0.0,
-    minProfitBp=3.5,
+    minProfitBp=10.0,
     minHoldSec=5.0,
     # Stage 1 profit-locked trailing harvest
     quickHoldSec=180.0,
@@ -238,8 +238,8 @@ DEF_CFG = dict(
     aloWaitSec=2.4,
     # v5.0 Dual-Track 0% Maker Standing Traps (ON by default; QQQ/SPY auto 0.5x scaled!)
     dualTrack=1.0,
-    makerOpenBp=12.0,
-    makerMinNetBp=3.5,
+    makerOpenBp=18.0,
+    makerMinNetBp=8.0,
     makerWaitSec=5.5,
     entrySlices=3.0,
     weekendPause=1.0,
@@ -4489,12 +4489,18 @@ def inverted_exit_quote(p, books, venues, cfg, fee_pct, now, fresh_ms):
         if extra is None or extra < 0:
             return None
         fees += extra * 100.0
-    return dict(netBp=net * 1e4 / notional - fees, refA=reference[0],
+    funding_bp = (float(p.get("fundingU") or 0.0) * 1e4 / notional) if notional > 0 else 0.0
+    return dict(netBp=net * 1e4 / notional - fees + funding_bp, refA=reference[0],
                 refB=reference[1], slipBp=slip)
 
 
 def age_exit_policy(p, cfg, now, scale):
-    """Return the immediate profit-taking target, including the elapsed holding tiers."""
+    """Return the immediate profit-taking / staged-unwind target by holding age:
+    - 1.5h..3h: +2.0bp*scale (长期持仓降档退出)
+    - 3h..6h:   +1.0bp*scale (长期持仓降档退出)
+    - 6h..12h:   0.0bp       (超时保本解套, covers fees + funding)
+    - >=12h:    -6.0bp*scale (超长持仓微亏解套, frees locked capital on bounce)
+    """
     half = inverted_target_bp(p, cfg, scale, "legacy-first-observation")
     opened = finite(p.get("t"))
     window = finite(cfg.get("softExitMin", 90.0))
@@ -4503,17 +4509,23 @@ def age_exit_policy(p, cfg, now, scale):
         window = 90.0
     if first_target is None or first_target <= 0:
         first_target = 2.0
-    if opened is not None and now >= opened and now - opened >= window * 60_000:
-        # A zero window has historically enabled the first tier immediately.
-        second_at = 2 * window if window > 0 else 180.0
-        target = first_target * scale
-        if now - opened >= second_at * 60_000:
-            target *= 0.5
-        normal_floor = (3.0 if "lt" in (p["a"], p["b"]) else 3.5) * scale
-        deviation = finite(p.get("inDev")) or 0.0
-        initial = max(normal_floor + scale, float(cfg.get("quickTpBp", 6)) * scale,
-                      deviation * 0.55 if deviation >= 15 * scale else 0.0)
-        return "长期持仓降档退出", min(target, half if half is not None else initial)
+    if opened is not None and now >= opened:
+        elapsed_ms = now - opened
+        if elapsed_ms >= 720 * 60_000:
+            return "超长持仓微亏解套", round(-6.0 * scale, 2)
+        if elapsed_ms >= 360 * 60_000:
+            return "超时保本解套", 0.0
+        if elapsed_ms >= window * 60_000:
+            # A zero window has historically enabled the first tier immediately.
+            second_at = 2 * window if window > 0 else 180.0
+            target = first_target * scale
+            if elapsed_ms >= second_at * 60_000:
+                target *= 0.5
+            normal_floor = (3.0 if "lt" in (p["a"], p["b"]) else 3.5) * scale
+            deviation = finite(p.get("inDev")) or 0.0
+            initial = max(normal_floor + scale, float(cfg.get("quickTpBp", 6)) * scale,
+                          deviation * 0.55 if deviation >= 15 * scale else 0.0)
+            return "长期持仓降档退出", min(target, half if half is not None else initial)
     return ("倒挂半目标退出", half) if half is not None else (None, None)
 
 
@@ -5356,12 +5368,12 @@ async def close_pair_trade(p: dict, reason: str, est_bp_net: float = 0.0, min_re
     if p.get("entryFeesEstimateU") is not None:
         view["entryFeesEstimateU"] = p["entryFeesEstimateU"] * qty / p["qty"]
     reason_from_age, age_floor = age_exit_policy(p, S.cfg, now_ms(), sym_bp_scale(sym))
-    strict = reason in ("倒挂半目标退出", "长期持仓降档退出")
+    strict = reason in ("倒挂半目标退出", "长期持仓降档退出", "超时保本解套", "超长持仓微亏解套")
     floor = min_req_bp if min_req_bp is not None else journal.get("floor")
     if not urgent and reason_from_age is not None:
         strict = True
         reason, floor = reason_from_age, age_floor
-    if strict and not urgent and (reason_from_age is None or floor is None or floor <= 0):
+    if strict and not urgent and (reason_from_age is None or floor is None or (reason in ("倒挂半目标退出", "长期持仓降档退出") and floor <= 0)):
         return
     quote = None
     allow_maker = False
@@ -6006,7 +6018,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v7.7-edgex-exit-fix",
+        engine="equity-multi-v7.8-staged-unwind",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
