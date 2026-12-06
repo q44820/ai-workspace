@@ -4299,7 +4299,8 @@ def inverted_target_bp(p, cfg, scale, origin):
     normal = max(round(floor, 2) + scale, float(cfg.get("quickTpBp", 6.0)) * scale,
                  deviation * 0.55 if deviation >= 15.0 * scale else 0.0)
     p["initialNormalTargetBp"] = normal
-    p["invertedTargetBp"] = normal / 2.0
+    # v7.3 Iron Law #2: any accidentally inverted (buy>=sell) position exits immediately once fees are recovered (+0.2bp net)!
+    p["invertedTargetBp"] = 0.2
     p["invertedTargetSource"] = origin
     return p["invertedTargetBp"]
 
@@ -4650,15 +4651,17 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         return
     l2_bid, l2_ask, _ = B.top(sym, leg2)
     ref2_now = (l2_ask if buy2 else l2_bid) or ref2
-    # v6.4 Dual-Leg Lock-In: once Leg 1 is ALREADY filled, give Leg 2 a +4bp live-BBO cushion so 1-2 tick jitter never causes a single leg!
+    # v7.3 Iron Law #1: NEVER allow Buy-High / Sell-Low! Leg 2 cushion + retry are STRICTLY clamped so buy_px < sell_px always.
     h_lim_f = float(hedge_limit)
+    tick2_f = float(hedge_tick)
+    iron_bound = (float(px1) - tick2_f) if buy2 else (float(px1) + tick2_f)
     if buy2 and l2_ask and l2_ask > 0:
-        exec_lim2 = max(h_lim_f, float(l2_ask) * 1.0004)
+        exec_lim2 = min(max(h_lim_f, float(l2_ask) * 1.0004), iron_bound)
     elif (not buy2) and l2_bid and l2_bid > 0:
-        exec_lim2 = min(h_lim_f, float(l2_bid) * 0.9996)
+        exec_lim2 = max(min(h_lim_f, float(l2_bid) * 0.9996), iron_bound)
     else:
-        exec_lim2 = h_lim_f
-    exec_lim2_dec = Decimal(quantize_dec(exec_lim2, str(hedge_tick), up=buy2)[0])
+        exec_lim2 = min(h_lim_f, iron_bound) if buy2 else max(h_lim_f, iron_bound)
+    exec_lim2_dec = Decimal(quantize_dec(exec_lim2, str(hedge_tick), up=not buy2)[0])
     second = entry_order_intent(intent, "opening", leg2, q_filled, buy2, "IOC")
     second["feePct"] = entry_order_fee(sym, leg2, False)
     S.save()
@@ -4671,7 +4674,7 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     except Exception as err:
         await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, f"对冲回报异常 {type(err).__name__}")
         return
-    # v6.4 Instant 150ms Hedge Retry: if Leg 2 missed/partial (not a hard -4217/-4218 bound reject), retry immediately at live BBO +6bp to lock dual leg!
+    # v7.3 Instant 150ms Hedge Retry: strictly clamped by Iron Law #1 (buy_px < sell_px) — never chase into Buy-High/Sell-Low!
     r2_filled_0 = finite((r2 or {}).get("filled")) or 0.0
     r2_reason = str((r2 or {}).get("reason") or "")
     if (r2_filled_0 < q_filled - dust_tol and "-4217" not in r2_reason and "-4218" not in r2_reason
@@ -4682,27 +4685,30 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
                 await V.refresh_one_book(sym, leg2)
                 nb2, na2, _ = B.top(sym, leg2)
                 retry_ref = (na2 if buy2 else nb2) or ref2_now
-                retry_lim_f = (retry_ref * 1.0006) if buy2 else (retry_ref * 0.9994)
-                retry_lim_dec = Decimal(quantize_dec(retry_lim_f, str(hedge_tick), up=buy2)[0])
-                second_r = entry_order_intent(intent, "opening", leg2, rem_h, buy2, "IOC")
-                second_r["feePct"] = entry_order_fee(sym, leg2, False)
-                extra_r = {"client_order_id": second_r["clientOrderId"]} if leg2 == "lt" else {}
-                S.note("sys", f"🔒{sym} 对冲补锁重试: {leg2} {'买' if buy2 else '卖'} {rem_h} 限价 {retry_lim_dec}")
-                r2b = await V.order(sym, leg2, rem_h, buy2, retry_ref, 0.0, False,
-                                    pre_pos=(pre2 + (r2_filled_0 if buy2 else -r2_filled_0)),
-                                    entry_limit=retry_lim_dec, **extra_r)
-                save_order_evidence(second_r, r2b)
-                f2b = finite((r2b or {}).get("filled")) or 0.0
-                px2b = finite((r2b or {}).get("avgPx"))
-                if f2b > 0 and px2b and px2b > 0:
-                    px2a = finite((r2 or {}).get("avgPx")) or px2b
-                    tot_f2 = round(r2_filled_0 + f2b, q_cap)
-                    avg_px2 = (r2_filled_0 * px2a + f2b * px2b) / tot_f2
-                    r2 = dict(r2 or {}, ok=True, filled=tot_f2, avgPx=avg_px2, uncertain=False)
-                    second["terminal"] = True
-                    second["priceConfirmed"] = True
-                    second["quantityConfirmed"] = True
-                    exec_lim2_dec = max(exec_lim2_dec, retry_lim_dec) if buy2 else min(exec_lim2_dec, retry_lim_dec)
+                # Only retry if live market can actually fill on the profitable side of px1 (Buy-Low / Sell-High)!
+                can_iron_retry = (na2 is not None and na2 <= iron_bound) if buy2 else (nb2 is not None and nb2 >= iron_bound)
+                if can_iron_retry:
+                    retry_lim_f = min(retry_ref * 1.0006, iron_bound) if buy2 else max(retry_ref * 0.9994, iron_bound)
+                    retry_lim_dec = Decimal(quantize_dec(retry_lim_f, str(hedge_tick), up=not buy2)[0])
+                    second_r = entry_order_intent(intent, "opening", leg2, rem_h, buy2, "IOC")
+                    second_r["feePct"] = entry_order_fee(sym, leg2, False)
+                    extra_r = {"client_order_id": second_r["clientOrderId"]} if leg2 == "lt" else {}
+                    S.note("sys", f"🔒{sym} 对冲补锁重试(严守低买高卖): {leg2} {'买' if buy2 else '卖'} {rem_h} 限价 {retry_lim_dec}")
+                    r2b = await V.order(sym, leg2, rem_h, buy2, retry_ref, 0.0, False,
+                                        pre_pos=(pre2 + (r2_filled_0 if buy2 else -r2_filled_0)),
+                                        entry_limit=retry_lim_dec, **extra_r)
+                    save_order_evidence(second_r, r2b)
+                    f2b = finite((r2b or {}).get("filled")) or 0.0
+                    px2b = finite((r2b or {}).get("avgPx"))
+                    if f2b > 0 and px2b and px2b > 0:
+                        px2a = finite((r2 or {}).get("avgPx")) or px2b
+                        tot_f2 = round(r2_filled_0 + f2b, q_cap)
+                        avg_px2 = (r2_filled_0 * px2a + f2b * px2b) / tot_f2
+                        r2 = dict(r2 or {}, ok=True, filled=tot_f2, avgPx=avg_px2, uncertain=False)
+                        second["terminal"] = True
+                        second["priceConfirmed"] = True
+                        second["quantityConfirmed"] = True
+                        exec_lim2_dec = max(exec_lim2_dec, retry_lim_dec) if buy2 else min(exec_lim2_dec, retry_lim_dec)
             except Exception:
                 pass
     hedge_ms = (time.perf_counter() - t_l2) * 1000.0
@@ -5814,7 +5820,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v7.2-clean-ledger",
+        engine="equity-multi-v7.3-iron-law-lock",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
