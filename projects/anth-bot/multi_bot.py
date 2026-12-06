@@ -4518,6 +4518,8 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
             mark_pair_backoff(sym, pk, "precheck")
             return
         first_vid, leg1_why = choose_leg1(sym, va, vb, t2)
+        if "xyz" in (va, vb):
+            first_vid, leg1_why = "xyz", "v7.5 HL-xyz先手(避800ms减速带单腿)"
         ev2_net = float(ev2["netDev"])
 
     ref_a = float(ev2["vwapA"])
@@ -4601,8 +4603,8 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     q_cap = min(q_dec, 4)
     dust_tol = max(10 ** (-min(q_dec, 3)), 0.002)
 
-    if not is_maker_track:
-        # v7.4 Ultra-Fast Parallel Dual-Leg IOC: fire BOTH legs in the exact same millisecond (cuts latency from T1+T2 to max(T1,T2)!)
+    if (not is_maker_track) and ("xyz" not in (leg1, leg2)):
+        # v7.4 Ultra-Fast Parallel Dual-Leg IOC (for non-HL-xyz fast venues: Arcus/Aster/Lighter/EdgeX)
         second = entry_order_intent(intent, "opening", leg2, qty, buy2, "IOC")
         second["feePct"] = entry_order_fee(sym, leg2, False)
         S.save_async()
@@ -4650,23 +4652,29 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         t_l1 = time.perf_counter()
         try:
             entry_med_val = float(ev2["med"])
-            m_wait = max(0.8, min(10.0, float(S.cfg.get("makerWaitSec", 5.5))))
-            if leg1 == "aster":
-                r1 = await V.order_aster_alo(
-                    sym, qty, buy1, leg2, dir_, va, vb, req_ob, pre1,
-                    entry_med=entry_med_val, ref_leg2=ref2,
-                    wait_sec_override=m_wait, require_dual_track=True,
-                    target_px_override=first_limit,
-                )
-            elif leg1 == "arcus":
-                r1 = await V.order_arcus_alo(
-                    sym, qty, buy1, leg2, dir_, va, vb, req_ob, pre1,
-                    entry_med=entry_med_val, ref_leg2=ref2,
-                    wait_sec_override=m_wait, require_dual_track=True,
-                    target_px_override=first_limit,
-                )
+            if is_maker_track:
+                m_wait = max(0.8, min(10.0, float(S.cfg.get("makerWaitSec", 5.5))))
+                if leg1 == "aster":
+                    r1 = await V.order_aster_alo(
+                        sym, qty, buy1, leg2, dir_, va, vb, req_ob, pre1,
+                        entry_med=entry_med_val, ref_leg2=ref2,
+                        wait_sec_override=m_wait, require_dual_track=True,
+                        target_px_override=first_limit,
+                    )
+                elif leg1 == "arcus":
+                    r1 = await V.order_arcus_alo(
+                        sym, qty, buy1, leg2, dir_, va, vb, req_ob, pre1,
+                        entry_med=entry_med_val, ref_leg2=ref2,
+                        wait_sec_override=m_wait, require_dual_track=True,
+                        target_px_override=first_limit,
+                    )
+                else:
+                    return
             else:
-                return
+                # v7.5 Serial HL-xyz Leg 1 first (if 800ms speed bump misses -> 0 single leg, $0 loss!)
+                extra1_s = {"client_order_id": first["clientOrderId"]} if leg1 == "lt" else {}
+                r1 = await V.order(sym, leg1, qty, buy1, ref1, 0.0, False, pre_pos=pre1,
+                                   entry_limit=first_limit, **extra1_s)
             save_order_evidence(first, r1)
         except Exception as err:
             await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, f"首腿回报异常 {type(err).__name__}")
@@ -4860,12 +4868,27 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
             cur_b = -cur_a
             s_pre1 = cur_a if leg1 == va else cur_b
             s_pre2 = cur_b if leg2 == vb else cur_a
-            # v7.4 Parallel Iceberg Follow-up Slice: fire both legs simultaneously (cuts Slice 2 latency in half!)
-            sr1, sr2 = await asyncio.gather(
-                V.order(sym, leg1, s_qty, buy1, s_ref1, 0.0, False, pre_pos=s_pre1, entry_limit=s_l1_lim),
-                V.order(sym, leg2, s_qty, buy2, s_ref2, 0.0, False, pre_pos=s_pre2, entry_limit=s_l2_lim),
-                return_exceptions=True,
-            )
+            if "xyz" in (leg1, leg2):
+                # v7.5 Serial HL-xyz first on Iceberg follow-up slice too
+                try:
+                    sr1 = await V.order(sym, leg1, s_qty, buy1, s_ref1, 0.0, False, pre_pos=s_pre1, entry_limit=s_l1_lim)
+                except Exception:
+                    sr1 = {"ok": False, "filled": 0.0}
+                sf1_pre = finite((sr1 or {}).get("filled")) if isinstance(sr1, dict) else 0.0
+                if not sf1_pre or sf1_pre <= 0:
+                    S.note("sys", f"🧊{sym} 第{s_idx}批 HL-xyz 减速带未成，零敞口停止续打 ({slices_done}/{slices}批)")
+                    break
+                try:
+                    sr2 = await V.order(sym, leg2, round(sf1_pre, min(s_q_dec, 4)), buy2, s_ref2, 0.0, False, pre_pos=s_pre2, entry_limit=s_l2_lim)
+                except Exception as err:
+                    sr2 = {"ok": False, "filled": 0.0, "reason": str(err)}
+            else:
+                # v7.4 Parallel Iceberg Follow-up Slice: fire both legs simultaneously (cuts Slice 2 latency in half!)
+                sr1, sr2 = await asyncio.gather(
+                    V.order(sym, leg1, s_qty, buy1, s_ref1, 0.0, False, pre_pos=s_pre1, entry_limit=s_l1_lim),
+                    V.order(sym, leg2, s_qty, buy2, s_ref2, 0.0, False, pre_pos=s_pre2, entry_limit=s_l2_lim),
+                    return_exceptions=True,
+                )
             sf1 = finite(sr1.get("filled")) if isinstance(sr1, dict) else 0.0
             sf2 = finite(sr2.get("filled")) if isinstance(sr2, dict) else 0.0
             s_px1 = finite(sr1.get("avgPx")) if isinstance(sr1, dict) else None
@@ -5869,7 +5892,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v7.4-ultra-fast",
+        engine="equity-multi-v7.5-xyz-serial-first",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
