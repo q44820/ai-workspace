@@ -66,7 +66,7 @@ summary{cursor:pointer;font-size:12.5px;color:var(--b);user-select:none}
 .adv-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
 @media(max-width:560px){.adv-grid{grid-template-columns:repeat(2,1fr)}}
 .adv-grid .field input{font-size:13px;padding:6px 8px}
-.wallets{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-top:12px}
+.wallets{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:12px}
 @media(max-width:1280px){.wallets{grid-template-columns:repeat(3,1fr)}}
 @media(max-width:760px){.wallets{grid-template-columns:1fr}}
 .wcard{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px 14px}
@@ -782,7 +782,7 @@ function draw(d){
       <div class="pv">${fmtPctBundle(b, u, sgn)}</div>
     </div>`).join("");
   const pv = pf.venues || {};
-  const vNames = [["arcus","Arcus"],["xyz","HL-xyz"],["lt","Lighter"],["aster","Aster"],["edgex","EdgeX"]];
+  const vNames = [["arcus","Arcus"],["xyz","HL-xyz"],["lt","Lighter"],["aster","Aster"],["edgex","EdgeX"],["bp","Backpack"]];
   const vParts = vNames.map(([k, nm]) => pv[k]?.n ? `${nm} P50 ${Math.round(pv[k].p50)}ms / P95 ${Math.round(pv[k].p95)}ms (n=${pv[k].n})` : `${nm} —`);
   $("perfVenues").textContent = vParts.join(" ｜ ");
 
