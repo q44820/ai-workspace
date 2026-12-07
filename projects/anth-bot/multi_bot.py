@@ -104,6 +104,9 @@ EDGEX_PASSPHRASE = ENV("EDGEX_PASSPHRASE", "").strip()
 BP_REST = ENV("BACKPACK_BASE_URL", "https://api.backpack.exchange").rstrip("/")
 BP_API_KEY = ENV("BACKPACK_API_KEY", "").strip()
 BP_API_SECRET = ENV("BACKPACK_API_SECRET", "").strip()
+ONDO_REST = ENV("ONDO_BASE_URL", "https://api.ondoperps.xyz").rstrip("/")
+ONDO_KEY_ID = ENV("ONDO_KEY_ID", "").strip()
+ONDO_API_SECRET = ENV("ONDO_API_SECRET", "").strip()
 
 STATE_F = Path(ENV("MULTI_STATE_FILE", str(HERE / "state_multi.json")))
 CONTROL_HTML = Path(ENV("MULTI_CONTROL_HTML", str(HERE / "control_multi.html")))
@@ -118,26 +121,26 @@ EQUITY_MAX_AGE_MS = 25000
 BOOK_WAKE = asyncio.Event()
 
 SYMBOLS = [
-    dict(sym="QQQ",   label="QQQ",   arcus="QQQ-USD",   arcus_id=24, xyz=None,        io=None, lt_id=129,   aster="QQQUSDT",  edgex="QQQUSDC",  bp="QQQ.US_USDC_PERP"),
-    dict(sym="SPY",   label="SPY",   arcus="SPY-USD",   arcus_id=23, xyz=None,        io=None, lt_id=128,   aster="SPYUSDT",  edgex="SPYUSDC",  bp="SPY.US_USDC_PERP"),
-    dict(sym="NVDA",  label="NVDA",  arcus="NVDA-USD",  arcus_id=28, xyz="xyz:NVDA",  io=None, lt_id=110,   aster="NVDAUSDT", edgex="NVDAUSDC", bp="NVDA.US_USDC_PERP"),
-    dict(sym="SNDK",  label="SNDK",  arcus="SNDK-USD",  arcus_id=33, xyz="xyz:SNDK",  io=None, lt_id=11649, aster="SNDKUSDT", edgex=None,       bp="SNDK.US_USDC_PERP"),
-    dict(sym="AAPL",  label="AAPL",  arcus="AAPL-USD",  arcus_id=30, xyz="xyz:AAPL",  io=None, lt_id=113,   aster="AAPLUSDT", edgex="AAPLUSDC", bp="AAPL.US_USDC_PERP"),
-    dict(sym="MSFT",  label="MSFT",  arcus="MSFT-USD",  arcus_id=32, xyz="xyz:MSFT",  io=None, lt_id=115,   aster="MSFTUSDT", edgex="MSFTUSDC", bp=None),
-    dict(sym="GOOGL", label="GOOGL", arcus="GOOGL-USD", arcus_id=14, xyz="xyz:GOOGL", io=None, lt_id=116,   aster="GOOGLUSDT",edgex="GOOGLUSDC",bp="GOOGL.US_USDC_PERP"),
-    dict(sym="AMZN",  label="AMZN",  arcus="AMZN-USD",  arcus_id=31, xyz="xyz:AMZN",  io=None, lt_id=114,   aster="AMZNUSDT", edgex="AMZNUSDC", bp="AMZN.US_USDC_PERP"),
-    dict(sym="META",  label="META",  arcus="META-USD",  arcus_id=15, xyz="xyz:META",  io=None, lt_id=117,   aster="METAUSDT", edgex="METAUSDC", bp="META.US_USDC_PERP"),
-    dict(sym="TSLA",  label="TSLA",  arcus="TSLA-USD",  arcus_id=29, xyz="xyz:TSLA",  io=None, lt_id=112,   aster="TSLAUSDT", edgex="TSLAUSDC", bp="TSLA.US_USDC_PERP"),
-    dict(sym="ORCL",  label="ORCL",  arcus="ORCL-USD",  arcus_id=37, xyz="xyz:ORCL",  io=None, lt_id=165,   aster="ORCLUSDT", edgex="ORCLUSDC", bp=None),
-    dict(sym="ANT",   label="ANT",   arcus="ANT-USD",   arcus_id=88, xyz="xyz:ANT",   io=None, lt_id=10902, aster="ANTUSDT",  edgex="ANTUSDC",  bp="ANT.US_USDC_PERP"),
-    dict(sym="MU",    label="MU",    arcus="MU-USD",    arcus_id=16, xyz="xyz:MU",    io=None, lt_id=164,   aster="MUUSDT",   edgex="MUUSDC",   bp="MU.US_USDC_PERP"),
-    dict(sym="AMD",   label="AMD",   arcus="AMD-USD",   arcus_id=9,  xyz="xyz:AMD",   io=None, lt_id=138,   aster="AMDUSDT",  edgex="AMDUSDC",  bp="AMD.US_USDC_PERP"),
-    dict(sym="MSTR",  label="MSTR",  arcus="MSTR-USD",  arcus_id=47, xyz="xyz:MSTR",  io=None, lt_id=122,   aster="MSTRUSDT", edgex="MSTRUSDC", bp=None),
-    dict(sym="CRCL",  label="CRCL",  arcus="CRCL-USD",  arcus_id=19, xyz="xyz:CRCL",  io=None, lt_id=121,   aster="CRCLUSDT", edgex="CRCLUSDC", bp="CRCL.US_USDC_PERP"),
-    dict(sym="SPCX",  label="SPCX",  arcus="SPCX-USD",  arcus_id=38, xyz="xyz:SPCX",  io=None, lt_id=194,   aster="SPCXUSDT", edgex="SPCXUSDC", bp="SPCX.US_USDC_PERP"),
-    dict(sym="SKHY",  label="SKHY",  arcus="SKHY-USD",  arcus_id=44, xyz="xyz:SKHY",  io=None, lt_id=216,   aster="SKHYUSDT", edgex=None,       bp="SKHY.US_USDC_PERP"),
-    dict(sym="HOOD",  label="HOOD",  arcus="HOOD-USD",  arcus_id=18, xyz="xyz:HOOD",  io=None, lt_id=108,   aster="HOODUSDT", edgex="HOODUSDC", bp="HOOD.US_USDC_PERP"),
-    dict(sym="NBIS",  label="NBIS",  arcus="NBIS-USD",  arcus_id=46, xyz="xyz:NBIS",  io=None, lt_id=189,   aster="NBISUSDT", edgex=None,       bp=None),
+    dict(sym="QQQ",   label="QQQ",   arcus="QQQ-USD",   arcus_id=24, xyz=None,        io=None, lt_id=129,   aster="QQQUSDT",  edgex="QQQUSDC",  bp="QQQ.US_USDC_PERP",   ondo="QQQ-USD.P"),
+    dict(sym="SPY",   label="SPY",   arcus="SPY-USD",   arcus_id=23, xyz=None,        io=None, lt_id=128,   aster="SPYUSDT",  edgex="SPYUSDC",  bp="SPY.US_USDC_PERP",   ondo="SPY-USD.P"),
+    dict(sym="NVDA",  label="NVDA",  arcus="NVDA-USD",  arcus_id=28, xyz="xyz:NVDA",  io=None, lt_id=110,   aster="NVDAUSDT", edgex="NVDAUSDC", bp="NVDA.US_USDC_PERP",  ondo="NVDA-USD.P"),
+    dict(sym="SNDK",  label="SNDK",  arcus="SNDK-USD",  arcus_id=33, xyz="xyz:SNDK",  io=None, lt_id=11649, aster="SNDKUSDT", edgex=None,       bp="SNDK.US_USDC_PERP",  ondo="SNDK-USD.P"),
+    dict(sym="AAPL",  label="AAPL",  arcus="AAPL-USD",  arcus_id=30, xyz="xyz:AAPL",  io=None, lt_id=113,   aster="AAPLUSDT", edgex="AAPLUSDC", bp="AAPL.US_USDC_PERP",  ondo="AAPL-USD.P"),
+    dict(sym="MSFT",  label="MSFT",  arcus="MSFT-USD",  arcus_id=32, xyz="xyz:MSFT",  io=None, lt_id=115,   aster="MSFTUSDT", edgex="MSFTUSDC", bp=None,                 ondo="MSFT-USD.P"),
+    dict(sym="GOOGL", label="GOOGL", arcus="GOOGL-USD", arcus_id=14, xyz="xyz:GOOGL", io=None, lt_id=116,   aster="GOOGLUSDT",edgex="GOOGLUSDC",bp="GOOGL.US_USDC_PERP", ondo="GOOGL-USD.P"),
+    dict(sym="AMZN",  label="AMZN",  arcus="AMZN-USD",  arcus_id=31, xyz="xyz:AMZN",  io=None, lt_id=114,   aster="AMZNUSDT", edgex="AMZNUSDC", bp="AMZN.US_USDC_PERP",  ondo="AMZN-USD.P"),
+    dict(sym="META",  label="META",  arcus="META-USD",  arcus_id=15, xyz="xyz:META",  io=None, lt_id=117,   aster="METAUSDT", edgex="METAUSDC", bp="META.US_USDC_PERP",  ondo="META-USD.P"),
+    dict(sym="TSLA",  label="TSLA",  arcus="TSLA-USD",  arcus_id=29, xyz="xyz:TSLA",  io=None, lt_id=112,   aster="TSLAUSDT", edgex="TSLAUSDC", bp="TSLA.US_USDC_PERP",  ondo="TSLA-USD.P"),
+    dict(sym="ORCL",  label="ORCL",  arcus="ORCL-USD",  arcus_id=37, xyz="xyz:ORCL",  io=None, lt_id=165,   aster="ORCLUSDT", edgex="ORCLUSDC", bp=None,                 ondo="ORCL-USD.P"),
+    dict(sym="ANT",   label="ANT",   arcus="ANT-USD",   arcus_id=88, xyz="xyz:ANT",   io=None, lt_id=10902, aster="ANTUSDT",  edgex="ANTUSDC",  bp="ANT.US_USDC_PERP",   ondo="ANT-USD.P"),
+    dict(sym="MU",    label="MU",    arcus="MU-USD",    arcus_id=16, xyz="xyz:MU",    io=None, lt_id=164,   aster="MUUSDT",   edgex="MUUSDC",   bp="MU.US_USDC_PERP",    ondo="MU-USD.P"),
+    dict(sym="AMD",   label="AMD",   arcus="AMD-USD",   arcus_id=9,  xyz="xyz:AMD",   io=None, lt_id=138,   aster="AMDUSDT",  edgex="AMDUSDC",  bp="AMD.US_USDC_PERP",   ondo="AMD-USD.P"),
+    dict(sym="MSTR",  label="MSTR",  arcus="MSTR-USD",  arcus_id=47, xyz="xyz:MSTR",  io=None, lt_id=122,   aster="MSTRUSDT", edgex="MSTRUSDC", bp=None,                 ondo="MSTR-USD.P"),
+    dict(sym="CRCL",  label="CRCL",  arcus="CRCL-USD",  arcus_id=19, xyz="xyz:CRCL",  io=None, lt_id=121,   aster="CRCLUSDT", edgex="CRCLUSDC", bp="CRCL.US_USDC_PERP",  ondo="CRCL-USD.P"),
+    dict(sym="SPCX",  label="SPCX",  arcus="SPCX-USD",  arcus_id=38, xyz="xyz:SPCX",  io=None, lt_id=194,   aster="SPCXUSDT", edgex="SPCXUSDC", bp="SPCX.US_USDC_PERP",  ondo="SPCX-USD.P"),
+    dict(sym="SKHY",  label="SKHY",  arcus="SKHY-USD",  arcus_id=44, xyz="xyz:SKHY",  io=None, lt_id=216,   aster="SKHYUSDT", edgex=None,       bp="SKHY.US_USDC_PERP",  ondo="SKHY-USD.P"),
+    dict(sym="HOOD",  label="HOOD",  arcus="HOOD-USD",  arcus_id=18, xyz="xyz:HOOD",  io=None, lt_id=108,   aster="HOODUSDT", edgex="HOODUSDC", bp="HOOD.US_USDC_PERP",  ondo="HOOD-USD.P"),
+    dict(sym="NBIS",  label="NBIS",  arcus="NBIS-USD",  arcus_id=46, xyz="xyz:NBIS",  io=None, lt_id=189,   aster="NBISUSDT", edgex=None,       bp=None,                 ondo="NBIS-USD.P"),
 ]
 
 SYM_MAP = {s["sym"]: s for s in SYMBOLS}
@@ -153,14 +156,14 @@ for _s in SYMBOLS:
 LT_ID_TO_BASE = {s["lt_id"]: s["sym"] for s in SYMBOLS if s.get("lt_id") is not None}
 ASTER_SYM_TO_BASE = {s["aster"]: s["sym"] for s in SYMBOLS if s.get("aster")}
 
-ALL_VENUES = ("arcus", "xyz", "io", "lt", "aster", "edgex", "bp")
-ACTIVE_TRADE_VENUES = ("arcus", "lt", "aster", "edgex", "bp")
-WALLETS = ("arcus", "hl", "lt", "aster", "edgex", "bp")
-ACTIVE_WALLETS = ("arcus", "hl", "lt", "aster", "edgex", "bp")
+ALL_VENUES = ("arcus", "xyz", "io", "lt", "aster", "edgex", "bp", "ondo")
+ACTIVE_TRADE_VENUES = ("arcus", "lt", "aster", "edgex", "bp", "ondo")
+WALLETS = ("arcus", "hl", "lt", "aster", "edgex", "bp", "ondo")
+ACTIVE_WALLETS = ("arcus", "hl", "lt", "aster", "edgex", "bp", "ondo")
 ETF_HALF_SYMS = frozenset(("QQQ", "SPY"))
 CORE_BLUECHIP_SYMS = ["QQQ", "SPY", "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA"]
-VENUE_SHORT = {"arcus": "Arcus", "xyz": "HL-xyz", "io": "HL-io", "lt": "Lighter", "aster": "Aster", "edgex": "EdgeX", "bp": "Backpack"}
-WALLET_LABELS = {"arcus": "Arcus", "hl": "Hyperliquid (xyz)", "lt": "Lighter", "aster": "Aster", "edgex": "EdgeX", "bp": "Backpack"}
+VENUE_SHORT = {"arcus": "Arcus", "xyz": "HL-xyz", "io": "HL-io", "lt": "Lighter", "aster": "Aster", "edgex": "EdgeX", "bp": "Backpack", "ondo": "Ondo"}
+WALLET_LABELS = {"arcus": "Arcus", "hl": "Hyperliquid (xyz)", "lt": "Lighter", "aster": "Aster", "edgex": "EdgeX", "bp": "Backpack", "ondo": "Ondo Perps"}
 
 
 def sym_bp_scale(sym: str) -> float:
@@ -184,6 +187,8 @@ def sym_venues(sym: str):
         out.append("edgex")
     if meta.get("bp"):
         out.append("bp")
+    if meta.get("ondo"):
+        out.append("ondo")
     return out
 
 
@@ -220,6 +225,7 @@ DEF_CFG = dict(
     feeAster=0.0125,
     feeEdgex=0.0441,
     feeBp=0.05,
+    feeOndo=0.05,
     slipCapBp=8.0,
     cooldownSec=8.0,
     confirmSec=0.0,
@@ -575,8 +581,8 @@ class MultiBooks:
         self.lt_a = {s: {} for s in SYM_ORDER}
         self.lt_t = {s: 0 for s in SYM_ORDER}
         self.fund = {s: {} for s in SYM_ORDER}
-        self.ws_conn = {"arcus": False, "hl": False, "lt": False, "aster": False, "edgex": False, "bp": False}
-        self.ws_msg_t = {"arcus": 0, "hl": 0, "lt": 0, "aster": 0, "edgex": 0, "bp": 0}
+        self.ws_conn = {"arcus": False, "hl": False, "lt": False, "aster": False, "edgex": False, "bp": False, "ondo": False}
+        self.ws_msg_t = {"arcus": 0, "hl": 0, "lt": 0, "aster": 0, "edgex": 0, "bp": 0, "ondo": 0}
 
     def get(self, sym: str, vid: str):
         if vid == "lt":
@@ -666,6 +672,7 @@ WAL = {
     "aster": dict(equity=None, avail=None, keyOk=False, t=0, pos={}),
     "edgex": dict(equity=None, avail=None, keyOk=False, t=0, pos={}),
     "bp":    dict(equity=None, avail=None, keyOk=False, t=0, pos={}),
+    "ondo":  dict(equity=None, avail=None, keyOk=False, t=0, pos={}),
 }
 
 
@@ -685,6 +692,8 @@ def cached_pos(sym: str, vid: str) -> float:
         return float((WAL["edgex"]["pos"].get(sym) or {}).get("qty") or 0.0)
     if vid == "bp":
         return float((WAL["bp"]["pos"].get(sym) or {}).get("qty") or 0.0)
+    if vid == "ondo":
+        return float((WAL["ondo"]["pos"].get(sym) or {}).get("qty") or 0.0)
     return float((WAL["lt"]["pos"].get(sym) or {}).get("qty") or 0.0)
 
 
@@ -936,6 +945,10 @@ class MultiClients:
         self.bp_sym_to_base = {}
         self.bp_taker_pct = 0.05
         self.bp_maker_pct = 0.02
+        self.ondo_spec = {}
+        self.ondo_mkt_to_base = {}
+        self.ondo_taker_pct = 0.05
+        self.ondo_maker_pct = 0.02
         self.aster_signer = ""
         self.aster_dual_side = False
         self._aster_last_s = 0
@@ -1254,9 +1267,41 @@ class MultiClients:
             else:
                 WAL["bp"]["keyOk"] = False
 
+            if ONDO_KEY_ID and ONDO_API_SECRET:
+                try:
+                    async with self.session().get(f"{ONDO_REST}/v1/markets", headers={"User-Agent": "anth-bot/1.0"}) as r_on:
+                        mkts_on = await r_on.json() if r_on.status == 200 else {}
+                    plist_on = (((mkts_on or {}).get("result") or {}).get("perps") or {}).get("tradingPairs") or []
+                    on_name_to_sym = {m["ondo"]: m["sym"] for m in SYMBOLS if m.get("ondo")}
+                    for mk in plist_on:
+                        msym = str(mk.get("market") or "")
+                        sym_o = on_name_to_sym.get(msym)
+                        if not sym_o or mk.get("disabled") or str(mk.get("tradingState") or "").upper() != "TRADING":
+                            continue
+                        tick_s = str(mk.get("quoteIncrement") or "0.01")
+                        step_s = str(mk.get("baseIncrement") or "0.01")
+                        sz_dec = len(step_s.split(".")[1].rstrip("0")) if "." in step_s else 0
+                        tf_o = (finite(mk.get("takerFee")) or 0.0005) * 100.0
+                        mf_o = (finite(mk.get("makerFee")) or 0.0002) * 100.0
+                        max_lv = int(finite(mk.get("maxLeverage")) or 10)
+                        self.ondo_spec[sym_o] = dict(
+                            market=msym, tick=tick_s, step=step_s, sz_dec=sz_dec,
+                            min_qty=float(step_s), taker_pct=tf_o, maker_pct=mf_o, max_lev=max_lv,
+                        )
+                        self.ondo_mkt_to_base[msym] = sym_o
+                        self.ondo_taker_pct, self.ondo_maker_pct = tf_o, mf_o
+                    bc_o, bres_o = await self._ondo_req("GET", "/v1/perps/balance")
+                    WAL["ondo"]["keyOk"] = (bc_o == 200 and isinstance(bres_o, dict) and bres_o.get("success") is True and len(self.ondo_spec) > 0)
+                    log.info("Ondo Perps client ready (specs=%d, taker=%.4f%%, maker=%.4f%%)", len(self.ondo_spec), self.ondo_taker_pct, self.ondo_maker_pct)
+                except Exception as oe:
+                    log.warning("Ondo Perps init failed: %s", oe)
+                    WAL["ondo"]["keyOk"] = False
+            else:
+                WAL["ondo"]["keyOk"] = False
+
             await self.reconcile_startup()
             self.ready = True
-            S.note("sys", f"多标的 v8.2 引擎就绪（{len(enabled_set())}/{len(SYM_ORDER)} 币 | Arcus+Lighter+Aster+EdgeX+Backpack）")
+            S.note("sys", f"多标的 v8.3 六所高速引擎就绪（{len(enabled_set())}/{len(SYM_ORDER)} 币 | Arcus+Lighter+Aster+EdgeX+Backpack+Ondo）")
         except Exception as e:
             self.ready = False
             self.err = str(e)
@@ -1304,6 +1349,20 @@ class MultiClients:
                     return True
                 if not quiet:
                     S.note("err", f"Aster {asym} 杠杆失败({st_c}): {str(resp)[:160]}")
+                return False
+            if vid == "ondo":
+                sp = self.ondo_spec.get(sym)
+                if not sp:
+                    return False
+                lv_use = min(int(lev), int(sp.get("max_lev", 10)))
+                st_c, resp = await self._ondo_req("POST", "/v1/perps/leverage", {"market": sp["market"], "leverage": str(lv_use)})
+                if st_c == 200 and isinstance(resp, dict) and resp.get("success"):
+                    self._lev_cache[key] = lev
+                    if not quiet:
+                        S.note("sys", f"Ondo {sp['market']} 杠杆已设 {lv_use}x")
+                    return True
+                if not quiet:
+                    S.note("err", f"Ondo {sp['market']} 杠杆失败({st_c}): {str(resp)[:160]}")
                 return False
         except Exception as e:
             if not quiet:
@@ -1363,6 +1422,11 @@ class MultiClients:
                 decs.append(int(sp.get("sz_dec", 2)))
                 mins.append(float(sp.get("min_qty", 0.01)))
                 mins.append(5.0 / max(mid_px, 1e-6))
+            elif vid == "ondo":
+                sp = self.ondo_spec.get(sym) or {}
+                decs.append(int(sp.get("sz_dec", 2)))
+                mins.append(float(sp.get("min_qty", 0.01)))
+                mins.append(10.0 / max(mid_px, 1e-6))
         q_dec = min(max(0, min(decs)), 4)
         step = 10.0 ** (-q_dec)
         qty = math.floor((notional / mid_px) / step) * step
@@ -1436,6 +1500,17 @@ class MultiClients:
                             B.books[sym]["bp"] = dict(bids=bl, asks=al, t=now_ms())
                             B.ws_conn["bp"] = True
                             B.ws_msg_t["bp"] = now_ms()
+            elif vid == "ondo" and sym in self.ondo_spec:
+                sp = self.ondo_spec[sym]
+                async with s.get(f"{ONDO_REST}/v1/perps/depth", params={"market": sp["market"], "depth": 12}, headers={"User-Agent": "anth-bot/1.0"}) as r:
+                    if r.status == 200:
+                        d = (await r.json()).get("result") or {}
+                        bl = sorted(((float(p), float(q)) for p, q in (d.get("bids") or []) if float(q) > 0), key=lambda x: x[0], reverse=True)[:12]
+                        al = sorted(((float(p), float(q)) for p, q in (d.get("asks") or []) if float(q) > 0), key=lambda x: x[0])[:12]
+                        if bl and al and bl[0][0] <= al[0][0]:
+                            B.books[sym]["ondo"] = dict(bids=bl, asks=al, t=now_ms())
+                            B.ws_conn["ondo"] = True
+                            B.ws_msg_t["ondo"] = now_ms()
         except Exception as e:
             log.warning("refresh_one_book %s/%s: %s", sym, vid, e)
 
@@ -1820,9 +1895,87 @@ class MultiClients:
             )
         return eq, av, pos_map
 
+    async def _ondo_req(self, method: str, path: str, body: dict | None = None):
+        if not ONDO_KEY_ID or not ONDO_API_SECRET:
+            return 0, {"error": "Ondo未配置"}
+        ts = str(now_ms())
+        body_str = json.dumps(body, separators=(",", ":")) if body is not None else ""
+        sig = hmac.new(ONDO_API_SECRET.encode(), (ts + method.upper() + path + body_str).encode(), hashlib.sha256).hexdigest()
+        hdrs = {
+            "ONDO-KEY-ID": ONDO_KEY_ID,
+            "ONDO-TIMESTAMP": ts,
+            "ONDO-SIGN": sig,
+            "Content-Type": "application/json",
+            "User-Agent": "anth-bot/1.0",
+        }
+        url = f"{ONDO_REST}{path}"
+        s = self.session()
+        if method.upper() == "GET":
+            async with s.get(url, headers=hdrs) as r:
+                txt = await r.text()
+                try:
+                    return r.status, json.loads(txt)
+                except Exception:
+                    return r.status, {"raw": txt[:300]}
+        elif method.upper() == "POST":
+            async with s.post(url, headers=hdrs, data=body_str) as r:
+                txt = await r.text()
+                try:
+                    return r.status, json.loads(txt)
+                except Exception:
+                    return r.status, {"raw": txt[:300]}
+        else:
+            async with s.delete(url, headers=hdrs, data=body_str) as r:
+                txt = await r.text()
+                try:
+                    return r.status, json.loads(txt)
+                except Exception:
+                    return r.status, {"raw": txt[:300]}
+
+    async def read_ondo(self):
+        return await self._read_wallet("ondo", self._fetch_ondo_account)
+
+    async def _fetch_ondo_account(self):
+        if not ONDO_KEY_ID or not ONDO_API_SECRET:
+            return None, None, {}
+        (c_bal, bal_resp), (c_pos, pos_resp) = await asyncio.gather(
+            self._ondo_req("GET", "/v1/perps/balance"),
+            self._ondo_req("GET", "/v1/perps/positions"),
+        )
+        if c_bal != 200 or not isinstance(bal_resp, dict) or not bal_resp.get("success"):
+            raise RuntimeError(f"Ondo balance read failed ({c_bal}): {str(bal_resp)[:120]}")
+        br = bal_resp.get("result") or {}
+        eq = finite(br.get("marginBalance"))
+        if eq is None:
+            eq = finite(br.get("walletBalance"))
+        av = finite(br.get("availableMargin"))
+        if av is None:
+            av = eq
+        pos_map = {}
+        plist = (pos_resp.get("result") or []) if (c_pos == 200 and isinstance(pos_resp, dict) and pos_resp.get("success")) else []
+        for row in plist:
+            msym = str(row.get("market") or "")
+            sym = self.ondo_mkt_to_base.get(msym)
+            if not sym:
+                continue
+            direction = str(row.get("direction") or "").lower()
+            if direction == "neutral":
+                continue
+            sz = finite(row.get("netQuantity")) or 0.0
+            if abs(sz) < 1e-9:
+                continue
+            if direction == "short" and sz > 0:
+                sz = -sz
+            pos_map[sym] = dict(
+                qty=sz,
+                entry=finite(row.get("averageEntryPrice")),
+                liq=finite(row.get("liquidationPrice")),
+            )
+        return eq, av, pos_map
+
     async def read_all_accounts(self):
         return await asyncio.gather(
-            self.read_arcus(), self.read_hl(), self.read_lt(), self.read_aster(), self.read_edgex(), self.read_bp(), return_exceptions=True
+            self.read_arcus(), self.read_hl(), self.read_lt(), self.read_aster(), self.read_edgex(), self.read_bp(), self.read_ondo(), return_exceptions=True
         )
 
     async def read_pos_pair(self, sym: str, va: str, vb: str):
@@ -1840,6 +1993,8 @@ class MultiClients:
             tasks.append(self.read_edgex())
         if "bp" in wallets:
             tasks.append(self.read_bp())
+        if "ondo" in wallets:
+            tasks.append(self.read_ondo())
         await asyncio.gather(*tasks)
         if not all(wallet_snapshot_fresh(w) for w in wallets):
             raise RuntimeError("交易所持仓快照不可用")
@@ -2103,6 +2258,19 @@ class MultiClients:
                         tot_fee += abs(finite(row.get("fee")) or 0.0)
                     if tot_q > 0:
                         return dict(source="exchange_api", filled=tot_q, avgPx=tot_not / tot_q, feeUsd=round(tot_fee, 8))
+            if vid == "ondo" and oid and ONDO_KEY_ID and ONDO_API_SECRET:
+                code, resp = await self._ondo_req("GET", f"/v1/perps/orders/{oid}/fills")
+                rows = (resp.get("result") or []) if (code == 200 and isinstance(resp, dict) and resp.get("success")) else []
+                tot_q = tot_not = tot_fee = 0.0
+                for row in rows:
+                    q = finite(row.get("size")) or 0.0
+                    px = finite(row.get("price")) or 0.0
+                    if q > 0 and px > 0:
+                        tot_q += q
+                        tot_not += q * px
+                    tot_fee += abs(finite(row.get("fee")) or 0.0) - abs(finite(row.get("feeRebate")) or 0.0)
+                if tot_q > 0:
+                    return dict(source="exchange_api", filled=tot_q, avgPx=tot_not / tot_q, feeUsd=round(max(0.0, tot_fee), 8))
         except Exception:
             return None
         return None
@@ -2184,6 +2352,14 @@ class MultiClients:
                         if ts >= start_ms and (not end_ms or ts <= end_ms):
                             tot += finite(r.get("quantity")) or 0.0
                     return round(tot, 6)
+            elif vid == "ondo" and ONDO_KEY_ID and ONDO_API_SECRET and sym in self.ondo_spec:
+                sp = self.ondo_spec[sym]
+                qs = f"market={sp['market']}&startTime={int(start_ms)}&limit=100"
+                if end_ms:
+                    qs += f"&endTime={int(end_ms)}"
+                code, resp = await self._ondo_req("GET", f"/v1/perps/funding_fees?{qs}")
+                rows = (resp.get("result") or []) if (code == 200 and isinstance(resp, dict) and resp.get("success")) else []
+                return round(sum(finite(r.get("amount")) or 0.0 for r in rows), 6)
         except Exception:
             return 0.0
         return 0.0
@@ -2955,12 +3131,54 @@ class MultiClients:
         S.note("fill", f"Backpack {sym} {el_ms:.0f}ms qty={filled:g} 终态=True")
         return fill_receipt(sz, round(filled, sp["sz_dec"]), avg_px, True, oid=oid)
 
+    async def order_ondo(self, sym: str, qty: float, is_buy: bool, ref_px: float, slip_bp: float, reduce_only: bool, pre_pos: float | None = None):
+        t0 = time.perf_counter()
+        if not ONDO_KEY_ID or not ONDO_API_SECRET or sym not in self.ondo_spec:
+            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason="Ondo未就绪或无规格", terminal=True)
+        sp = self.ondo_spec[sym]
+        worst = float(ref_px)
+        if reduce_only:
+            worst = worst * (1.0 + slip_bp / 1e4) if is_buy else worst * (1.0 - slip_bp / 1e4)
+        px_str, _ = quantize_dec(worst, sp["tick"], up=is_buy if reduce_only else not is_buy)
+        qty_str, _ = quantize_dec(abs(qty), sp["step"], up=False)
+        sz = float(qty_str)
+        S.note("order", f"Ondo {sym} {'买' if is_buy else '卖'} {qty_str} IOC 限价 {px_str}" + (" 只减仓" if reduce_only else ""))
+        if DRY_RUN:
+            return fill_receipt(sz, sz, float(ref_px), True)
+        body = {
+            "market": sp["market"],
+            "side": "buy" if is_buy else "sell",
+            "type": "limit",
+            "price": px_str,
+            "size": qty_str,
+            "timeInForce": "IOC",
+            "reduceOnly": bool(reduce_only),
+        }
+        try:
+            code, resp = await self._ondo_req("POST", "/v1/perps/orders", body)
+        except Exception as err:
+            el_ms = (time.perf_counter() - t0) * 1000.0
+            S.note("err", f"Ondo {sym} 下单异常 ({el_ms:.0f}ms): {str(err)[:160]}")
+            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason=str(err)[:120], uncertain=False, terminal=True)
+        el_ms = (time.perf_counter() - t0) * 1000.0
+        if code not in (200, 201) or not isinstance(resp, dict) or not resp.get("success"):
+            S.note("err", f"Ondo {sym} 下单失败 ({code}, {el_ms:.0f}ms): {str(resp)[:180]}")
+            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason=str(resp)[:120], uncertain=False, terminal=True)
+        res = resp.get("result") or {}
+        oid = str(res.get("orderId") or "")
+        filled = finite(res.get("filledSize")) or 0.0
+        cost = finite(res.get("filledCost")) or 0.0
+        avg_px = (cost / filled) if (filled > 0 and cost > 0) else None
+        S.rec_leg_ms("ondo", el_ms)
+        S.note("fill", f"Ondo {sym} {el_ms:.0f}ms qty={filled:g} 终态=True")
+        return fill_receipt(sz, round(filled, sp["sz_dec"]), avg_px, True, oid=oid)
+
     async def order(self, sym: str, vid: str, qty: float, is_buy: bool, ref_px: float, slip_bp: float, reduce_only: bool, pre_pos: float | None = None, *, entry_limit=None, client_order_id=None):
         if vid == "io" and not reduce_only:
             S.note("err", f"v6.5 硬拦截：已永久禁用 Hyperliquid io ({vid}) 开仓")
             return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason="已禁用HL-io开仓")
         if not reduce_only:
-            if vid not in ("aster", "arcus", "lt", "xyz", "edgex", "bp") or entry_limit is None or not math.isfinite(float(entry_limit)) or float(entry_limit) <= 0:
+            if vid not in ("aster", "arcus", "lt", "xyz", "edgex", "bp", "ondo") or entry_limit is None or not math.isfinite(float(entry_limit)) or float(entry_limit) <= 0:
                 return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason="开仓缺少有效硬限价")
             ref_px, slip_bp = float(entry_limit), 0.0
         if vid == "arcus":
@@ -2973,6 +3191,8 @@ class MultiClients:
             return await self.order_edgex(sym, qty, is_buy, ref_px, slip_bp, reduce_only, pre_pos=pre_pos)
         if vid == "bp":
             return await self.order_bp(sym, qty, is_buy, ref_px, slip_bp, reduce_only, pre_pos=pre_pos)
+        if vid == "ondo":
+            return await self.order_ondo(sym, qty, is_buy, ref_px, slip_bp, reduce_only, pre_pos=pre_pos)
         return await self.order_lt(sym, qty, is_buy, ref_px, slip_bp, reduce_only, pre_pos=pre_pos,
                                    client_order_id=client_order_id)
 
@@ -3014,6 +3234,12 @@ def venue_fee_pct(vid: str, sym: str | None = None) -> float:
             if tp is not None:
                 return float(tp)
         return float(S.cfg.get("feeBp", 0.05))
+    if vid == "ondo":
+        if sym:
+            tp = (V.ondo_spec.get(sym) or {}).get("taker_pct")
+            if tp is not None:
+                return float(tp)
+        return float(S.cfg.get("feeOndo", 0.05))
     return float(S.cfg.get("feeLt", 0.0))
 
 
@@ -3328,6 +3554,23 @@ async def poll_bp_books():
         await asyncio.sleep(1.0)
 
 
+async def poll_ondo_books():
+    """Fast 14ms-RTT Ondo Perps orderbook poller across all 20 enabled US stock perpetuals."""
+    await asyncio.sleep(1.0)
+    while True:
+        try:
+            if V.ondo_spec:
+                syms = [s for s in SYM_ORDER if s in V.ondo_spec and s in enabled_set()]
+                for i in range(0, len(syms), 6):
+                    batch = syms[i:i + 6]
+                    await asyncio.gather(*(V.refresh_one_book(s, "ondo") for s in batch), return_exceptions=True)
+                    BOOK_WAKE.set()
+                    await asyncio.sleep(0.15)
+        except Exception as e:
+            log.warning("poll_ondo_books: %s", e)
+        await asyncio.sleep(1.0)
+
+
 async def keep_connections_warm():
     """Keep TLS sockets hot on HL Exchange.session and Aster REST session every 8s."""
     await asyncio.sleep(1.5)
@@ -3625,6 +3868,8 @@ def pair_entry_req_ob(sym: str, va: str, vb: str, base_ob: float) -> float:
     if "edgex" in pair_s:
         return ob_s + 3.5 * sc
     if "bp" in pair_s:
+        return ob_s + 4.0 * sc
+    if "ondo" in pair_s:
         return ob_s + 4.0 * sc
     return ob_s + 10.0
 
@@ -4688,7 +4933,7 @@ def inverted_exit_quote(p, books, venues, cfg, fee_pct, now, fresh_ms):
     exit_fees = 0.0
     reference = []
     for venue, buy, entry in ((va, p["dir"] == "S", p["pxA"]), (vb, p["dir"] == "L", p["pxB"])):
-        v_fresh = max(fresh_ms, 5000) if venue in ("edgex", "bp") else fresh_ms
+        v_fresh = max(fresh_ms, 5000) if venue in ("edgex", "bp", "ondo") else fresh_ms
         if not books.fresh(sym, venue, now, v_fresh):
             return None
         book = books.get(sym, venue)
@@ -4718,8 +4963,8 @@ def inverted_exit_quote(p, books, venues, cfg, fee_pct, now, fresh_ms):
                 return None
             factor = 10 ** digits
             worst = (math.ceil(raw * factor) if buy else math.floor(raw * factor)) / factor
-        elif venue in ("aster", "arcus", "edgex", "bp"):
-            spec = (venues.aster_spec if venue == "aster" else (venues.arc_spec if venue == "arcus" else (venues.edgex_spec if venue == "edgex" else venues.bp_spec))).get(sym) or {}
+        elif venue in ("aster", "arcus", "edgex", "bp", "ondo"):
+            spec = {"aster": venues.aster_spec, "arcus": venues.arc_spec, "edgex": venues.edgex_spec, "bp": venues.bp_spec, "ondo": venues.ondo_spec}[venue].get(sym) or {}
             tick = finite(spec.get("tick"))
             if tick is None or tick <= 0:
                 return None
@@ -4924,9 +5169,9 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         leg2, buy2, ref2, pre2 = va, buy_a, ref_a, pa0
 
     base_slip = float(S.cfg.get("slipCapBp", 8.0))
-    if not all(v in ("aster", "arcus", "lt", "xyz", "edgex", "bp") for v in (leg1, leg2)):
+    if not all(v in ("aster", "arcus", "lt", "xyz", "edgex", "bp", "ondo") for v in (leg1, leg2)):
         return
-    specs = {"aster": V.aster_spec, "arcus": V.arc_spec, "lt": V.lt_spec, "edgex": V.edgex_spec, "bp": V.bp_spec}
+    specs = {"aster": V.aster_spec, "arcus": V.arc_spec, "lt": V.lt_spec, "edgex": V.edgex_spec, "bp": V.bp_spec, "ondo": V.ondo_spec}
     for v in (leg1, leg2):
         if v == "xyz":
             if not (SYM_MAP[sym].get("xyz") and SYM_MAP[sym]["xyz"] in V.hl_spec):
@@ -6179,6 +6424,12 @@ def wallets_view():
             tot = len(bs) or 16
             fee = f"Maker {V.bp_maker_pct:.2f}% | Taker {V.bp_taker_pct:.2f}% | 28ms直连"
             ws_ok = B.ws_healthy("bp", t)
+        elif wid == "ondo":
+            os_l = [s for s in SYM_ORDER if s in V.ondo_spec]
+            on = sum(1 for s in os_l if B.fresh(s, "ondo", t))
+            tot = len(os_l) or 20
+            fee = f"Maker {V.ondo_maker_pct:.2f}% | Taker {V.ondo_taker_pct:.2f}% | 14ms直连"
+            ws_ok = B.ws_healthy("ondo", t)
         else:
             on = sum(1 for s in SYM_ORDER if B.fresh(s, "lt", t))
             tot = len(SYM_ORDER)
@@ -6216,6 +6467,7 @@ def loss_view():
         equityAster=last.get("aster"),
         equityEdgex=last.get("edgex"),
         equityBp=last.get("bp"),
+        equityOndo=last.get("ondo"),
         resetAt=S.loss.get("resetAt"),
     )
 
@@ -6294,7 +6546,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v8.2-backpack",
+        engine="equity-multi-v8.3-ondo",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
@@ -6484,6 +6736,7 @@ async def main():
         ws_aster(),
         poll_edgex_books(),
         poll_bp_books(),
+        poll_ondo_books(),
         keep_connections_warm(),
         poll_balances(),
         engine(),
