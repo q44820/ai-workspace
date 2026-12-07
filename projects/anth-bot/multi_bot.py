@@ -5229,9 +5229,11 @@ async def finish_close(p, journal):
         fund_u = round(float(fa_c) + float(fb_c), 6)
     except Exception:
         pass
+    fields["fundingU"] = round(fund_u, 6)
     if fields.get("u") is not None and abs(fund_u) > 1e-8:
         fields["u"] = round(float(fields["u"]) + fund_u, 4)
-        fields["fundingU"] = fund_u
+        if notional and notional > 0:
+            fields["bp"] = round(float(fields["u"]) * 1e4 / notional, 2)
     net = fields["u"]
     balance = None
     if len(S.positions) == 1 and not p.get("concurrent") and finite(p.get("preTot")) is not None and p["preTot"] > 0:
@@ -6018,7 +6020,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v7.8-staged-unwind",
+        engine="equity-multi-v7.9-funding-col",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,

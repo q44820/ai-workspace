@@ -292,9 +292,9 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#1f6feb;cursor:pointer}
     <div class="tw">
       <table>
         <thead><tr>
-          <th># / 时间</th><th>类型</th><th>标的 / 方向</th><th>持仓</th><th>收益 bp</th><th>实盘净盈亏 U</th><th>手续费 U</th><th>说明</th>
+          <th># / 时间</th><th>类型</th><th>标的 / 方向</th><th>持仓</th><th>收益 bp</th><th title="已扣手续费并计入已结资金费的真实净盈亏">实盘净盈亏 U</th><th>手续费 U</th><th>资金费 U</th><th>说明</th>
         </tr></thead>
-        <tbody id="tb"><tr><td colspan="8" class="s">暂无实盘成交</td></tr></tbody>
+        <tbody id="tb"><tr><td colspan="9" class="s">暂无实盘成交</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -521,8 +521,15 @@ function recoveryBillRow(r) {
     cell(finished ? "核账中" : "待结算", "s");
   }
   cell(Number.isSafeInteger(feeN) ? (feeN/1e9).toFixed(4) : "—");
+  cell("—", "s");
   cell(r.reason || "—", "s");
   return tr.outerHTML;
+}
+function fundingCell(row) {
+  if (row.fundingU == null || !Number.isFinite(Number(row.fundingU))) return '<td class="s">—</td>';
+  const f = Number(row.fundingU);
+  if (Math.abs(f) < 1e-6) return '<td class="s">0.0000</td>';
+  return `<td class="${cls(f)}" title="持仓期间两所实际已结资金费合计（正=净收，负=净付，已计入实盘净盈亏）">${sg(f, 4)}</td>`;
 }
 function verifiedCell(row) {
   if (row.billSource === "suspect") return '<td class="yel">异常已剔除</td>';
@@ -817,8 +824,9 @@ function draw(d){
     <td class="${cls(r.bp)}" title="入场 ${sg(r.inS)}bp / 出场 ${sg(r.outS)}bp / 滑点 ${r.slipBp==null?"—":sg(r.slipBp)}bp / 耗时 ${r.openMs==null?"—":Math.round(r.openMs)+"ms"}"><b>${sg(r.bp)}bp</b></td>
     ${verifiedCell(r)}
     <td class="s">${r.fees==null?"—":Number(r.fees).toFixed(4)}</td>
+    ${fundingCell(r)}
     <td style="text-align:left">${r.reason||"—"}</td>
-  </tr>`).join("") : '<tr><td colspan="8" class="s">暂无该分类实盘成交</td></tr>';
+  </tr>`).join("") : '<tr><td colspan="9" class="s">暂无该分类实盘成交</td></tr>';
 
   const ol = [...(d.olog||[])].reverse().slice(0, 80);
   $("ol").innerHTML = ol.map(e=>`<tr><td>${bj(e.t)}</td><td class="${e.kind==="err"?"neg":e.kind==="fill"?"pos":""}">${e.kind||""}</td><td style="text-align:left;white-space:normal">${e.msg||""}</td></tr>`).join("");
