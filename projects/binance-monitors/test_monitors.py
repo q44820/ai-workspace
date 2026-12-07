@@ -46,6 +46,11 @@ class MonitorTests(unittest.TestCase):
         with patch.object(alpha,'fetch_api',return_value={'airdrops':[sample]}), patch.object(alpha,'market_circulation_check',return_value={}), patch.object(alpha,'monitor_stability',return_value=0), patch.object(alpha.time,'sleep'), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(alpha.main(),0)
         self.assertEqual(len(alpha.load_state()['airdrops']),1)
+    def test_calendar_box_and_expired(self):
+        now=int(alpha.time.time()*1000);row={'configId':'test-box','activityType':'box','status':'upcoming','claimStartTime':now+600000,'claimEndTime':now+900000,'boxConfigInfo':{'baseInfo':{'pointsThreshold':222}}}
+        page={'configs':[row,{**row,'configId':'old','status':'ended'}],'pageInfo':{'curPage':1,'total':2}}
+        with patch.object(alpha,'official_page',return_value=page):
+            data=alpha.fetch_api();self.assertEqual(len(data['airdrops']),1);x=data['airdrops'][0];self.assertEqual((x['token'],x['points'],alpha.airdrop_key(x)),('Alpha 盲盒',222,'binance:test-box'));self.assertTrue(alpha.parse_scheduled_dt(x))
     def test_08_alpha_cap(self):
         sample={'token':'DEMO','date':'2030-01-01','points':200}
         key=alpha.airdrop_key(sample);alpha.save_state({'airdrops':{key:{**sample,'points':100}},'alerts':{key:{'count':3}}})

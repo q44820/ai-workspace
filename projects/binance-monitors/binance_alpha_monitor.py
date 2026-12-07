@@ -136,23 +136,44 @@ def save_state(state: dict[str, Any]) -> None:
     )
 
 
+OFFICIAL_CALENDAR = 'https://www.binance.com/bapi/defi/v1/friendly/wallet-direct/buw/growth/query-alpha-airdrop'
+
+
+def official_page(page):
+    req = urllib.request.Request(OFFICIAL_CALENDAR, data=json.dumps({'page':page,'rows':20}).encode(), headers={'Content-Type':'application/json','Accept':'application/json'})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        j=json.load(resp)
+    if str(j.get('code'))!='000000' or not isinstance(j.get('data'),dict):
+        raise ValueError('官方领取日历返回错误')
+    return j['data']
+
+
 def fetch_api() -> dict[str, Any]:
-    req = urllib.request.Request(API_URL, headers=HEADERS)
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-        return json.loads(body)
-    except Exception as first_exc:
-        # Global env may point at a broken proxy/DNS path. Retry once direct-mode.
-        log(f"fetch_api 代理/默认网络失败，尝试直连: {first_exc}")
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=20) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-        return json.loads(body)
+    now=int(time.time()*1000); result=[]; ids=set(); count=0
+    for page in range(1,21):
+        d=official_page(page); rows=d['configs']; info=d['pageInfo']
+        if not isinstance(rows,list) or int(info['curPage'])!=page or (not rows and int(info['total'])>count):
+            raise ValueError('领取日历分页异常')
+        count+=len(rows); past_only=bool(rows)
+        for r in rows:
+            ident=r['configId']; start=int(r.get('claimStartTime') or 0); end=int(r.get('claimEndTime') or 0); status=str(r['status']).lower()
+            if not ident or ident in ids or not status: raise ValueError('领取活动编号或状态异常')
+            ids.add(ident)
+            if start>=now-86400000 or (status not in ('ended','expired','closed','cancelled','finished') and (not end or end>now)): past_only=False
+            if status in ('ended','expired','closed','cancelled','finished') or (end and end<=now): continue
+            if int(r.get('displayStartTime') or 0)>now: continue
+            box=r.get('boxConfigInfo') or {}; base=box.get('baseInfo') or {}; is_box=r.get('activityType')=='box'; token=r.get('tokenSymbol') or ('Alpha 盲盒' if is_box else None)
+            if not token: raise ValueError('领取活动缺少代币标识')
+            local=datetime.fromtimestamp(start/1000,timezone(timedelta(hours=8))) if start else None
+            result.append(dict(official_id=ident,token=token,name=r.get('configName') or token,date=local.strftime('%Y-%m-%d') if local else '',time=local.strftime('%H:%M') if local else '',points=r.get('pointsThreshold') or base.get('pointsThreshold') or r.get('secondPointsThreshold'),amount=r.get('airdropAmount'),status=status,contract_address=r.get('contractAddress') or '',chain_id=r.get('binanceChainId') or ''))
+        if past_only or count>=int(info['total']): break
+    else: raise ValueError('领取日历超过分页安全上限')
+    return {'airdrops':result,'source':'binance_official','checked_configs':count}
 
 
 def airdrop_key(item: dict[str, Any]) -> str:
     """Stable id, 优先用合约地址；否则用 token+date。"""
+    if item.get('official_id'): return 'binance:'+str(item['official_id'])
     addr = (item.get("contract_address") or "").lower()
     if addr:
         return f"addr:{addr}"
@@ -799,6 +820,9 @@ def main() -> int:
             log(f"PUSHED {key} ({rec['count']}/{ALERT_CAP if ALERT_CAP>0 else '∞'})")
         else:
             log(f"PUSH_FAIL {key}: 推送失败，本次不计数")
+            if PUSH:
+                if prev is None: new_seen.pop(key, None)
+                else: new_seen[key] = prev
 
         time.sleep(0.5)
 
@@ -850,6 +874,8 @@ def main() -> int:
         time.sleep(0.5)
 
     state["airdrops"] = new_seen
+    state['calendar_source'] = data.get('source')
+    state['calendar_records_checked'] = data.get('checked_configs')
     # 删掉那些已经从 API 里消失的 alerts（释放内存）
     state["alerts"] = {k: v for k, v in alerts.items() if k in new_seen}
 
