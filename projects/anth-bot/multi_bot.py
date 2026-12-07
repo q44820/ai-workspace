@@ -21,6 +21,8 @@ v3 Optimizations (Captain Playbook Alignment):
 """
 import asyncio
 import datetime as dt
+import hashlib
+import hmac
 import json
 import logging
 import math
