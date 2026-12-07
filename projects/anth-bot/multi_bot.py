@@ -5308,6 +5308,12 @@ async def close_pair_trade(p: dict, reason: str, est_bp_net: float = 0.0, min_re
         pause_close(p, "当前仓位与本笔归属冲突，需要核实")
         return
     if pa == 0 and pb == 0:
+        for order in journal["orders"]:
+            if not order.get("terminal"):
+                req_q = float(order.get("requestedQty") or 0.0)
+                age_ms = now_ms() - int(order.get("sentAt") or 0)
+                if req_q < 1e-4 or (not order.get("oid") and age_ms > 60_000):
+                    order["terminal"] = True
         if any(not order["terminal"] for order in journal["orders"]):
             p["closing"] = journal
             journal["retryAt"] = now_ms() + 10000
@@ -5322,7 +5328,7 @@ async def close_pair_trade(p: dict, reason: str, est_bp_net: float = 0.0, min_re
         booked, _ = close_leg_total(journal, venue)
         if abs(position) + booked > p["qty"] + 1e-10:
             return
-    balanced = abs(pa) == abs(pb)
+    balanced = abs(abs(pa) - abs(pb)) <= 1e-4
     if not balanced and "closing" not in p and not urgent:
         p["closing"] = journal
         journal["retryAt"] = now_ms() + 1000
@@ -6020,7 +6026,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v8.0-no-hl-trade",
+        engine="equity-multi-v8.1-dust-close-fix",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
