@@ -619,8 +619,8 @@ class MultiBooks:
             if not self.ws_healthy("lt", t):
                 return False
             return 0 <= t - ts <= LT_MAX_AGE_MS
-        if vid == "aster":
-            if not self.ws_healthy("aster", t):
+        if vid in ("aster", "edgex", "bp", "ondo"):
+            if not self.ws_healthy(vid, t):
                 return False
             return 0 <= t - ts <= ASTER_MAX_AGE_MS
         if not self.ws_healthy(vid, t) and (t - ts > 2500):
@@ -3522,55 +3522,230 @@ async def ws_aster():
         await asyncio.sleep(1.5)
 
 
-async def poll_edgex_books():
-    """Fast 23ms-RTT EdgeX V2 orderbook poller across all enabled US stock perpetuals."""
+async def ws_edgex():
+    """Real-time EdgeX V2 WebSocket depth.15 stream across all enabled US stock perpetuals."""
+    edgex_ws_url = ENV("EDGEX_WS_URL", "wss://edgex-quote-prod-v2.edgex.exchange/api/v1/public/ws")
     await asyncio.sleep(1.0)
     while True:
         try:
-            if V.edgex is not None and V.edgex_spec:
-                syms = [s for s in SYM_ORDER if s in V.edgex_spec and s in enabled_set()]
-                for i in range(0, len(syms), 6):
-                    batch = syms[i:i + 6]
-                    await asyncio.gather(*(V.refresh_one_book(s, "edgex") for s in batch), return_exceptions=True)
-                    BOOK_WAKE.set()
-                    await asyncio.sleep(0.15)
+            if not V.edgex_spec:
+                await asyncio.sleep(1.5)
+                continue
+            edgex_b = {}
+            edgex_a = {}
+            async with V.session().ws_connect(edgex_ws_url, heartbeat=20, timeout=10) as ws:
+                B.ws_conn["edgex"] = True
+                B.ws_msg_t["edgex"] = now_ms()
+                for sym, sp in list(V.edgex_spec.items()):
+                    edgex_b[sym] = {}
+                    edgex_a[sym] = {}
+                    await ws.send_json({"type": "subscribe", "channel": f"depth.{sp['contract_id']}.15"})
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        continue
+                    t_now = now_ms()
+                    B.ws_msg_t["edgex"] = t_now
+                    data = json.loads(msg.data)
+                    mtype = data.get("type")
+                    if mtype == "ping":
+                        await ws.send_json({"type": "pong", "time": data.get("time", str(t_now))})
+                        continue
+                    if mtype != "quote-event":
+                        continue
+                    ch = str(data.get("channel") or "")
+                    if not ch.startswith("depth."):
+                        continue
+                    parts = ch.split(".")
+                    sym = V.edgex_cid_to_sym.get(parts[1]) if len(parts) >= 2 else None
+                    if not sym:
+                        continue
+                    rows = (data.get("content") or {}).get("data") or []
+                    for bk in (rows if isinstance(rows, list) else [rows]):
+                        if not isinstance(bk, dict):
+                            continue
+                        is_delta = str(bk.get("depthType") or "").upper() == "CHANGED"
+                        if not is_delta:
+                            edgex_b[sym] = {}
+                            edgex_a[sym] = {}
+                        for x in (bk.get("bids") or []):
+                            px, sz = finite(x.get("price")), finite(x.get("size"))
+                            if px is None or sz is None:
+                                continue
+                            if sz <= 0:
+                                edgex_b[sym].pop(px, None)
+                            else:
+                                edgex_b[sym][px] = sz
+                        for x in (bk.get("asks") or []):
+                            px, sz = finite(x.get("price")), finite(x.get("size"))
+                            if px is None or sz is None:
+                                continue
+                            if sz <= 0:
+                                edgex_a[sym].pop(px, None)
+                            else:
+                                edgex_a[sym][px] = sz
+                        bl = sorted(edgex_b[sym].items(), key=lambda kv: kv[0], reverse=True)[:12]
+                        al = sorted(edgex_a[sym].items(), key=lambda kv: kv[0])[:12]
+                        if bl and al and bl[0][0] <= al[0][0]:
+                            B.books[sym]["edgex"] = dict(bids=bl, asks=al, t=t_now)
+                            BOOK_WAKE.set()
         except Exception as e:
-            log.warning("poll_edgex_books: %s", e)
-        await asyncio.sleep(1.0)
+            log.warning("ws_edgex: %s", e)
+        finally:
+            B.ws_conn["edgex"] = False
+        await asyncio.sleep(1.5)
 
 
-async def poll_bp_books():
-    """Fast 30ms-RTT Backpack Exchange orderbook poller across all enabled US stock perpetuals."""
+async def ws_bp():
+    """Real-time Backpack Exchange WebSocket depth.200ms stream with REST snapshot seed & anti-cross self-heal."""
+    bp_ws_url = ENV("BACKPACK_WS_URL", "wss://ws.backpack.exchange")
     await asyncio.sleep(1.0)
     while True:
         try:
-            if V.bp_spec:
-                syms = [s for s in SYM_ORDER if s in V.bp_spec and s in enabled_set()]
-                for i in range(0, len(syms), 6):
-                    batch = syms[i:i + 6]
-                    await asyncio.gather(*(V.refresh_one_book(s, "bp") for s in batch), return_exceptions=True)
-                    BOOK_WAKE.set()
-                    await asyncio.sleep(0.15)
+            if not V.bp_spec:
+                await asyncio.sleep(1.5)
+                continue
+            bp_b = {s: {} for s in V.bp_spec}
+            bp_a = {s: {} for s in V.bp_spec}
+            last_reseed = {}
+
+            async def seed_one(sym_s: str):
+                sp = V.bp_spec.get(sym_s)
+                if not sp:
+                    return
+                try:
+                    async with V.session().get(f"{BP_REST}/api/v1/depth", params={"symbol": sp["symbol"], "limit": 20}) as r:
+                        if r.status == 200:
+                            d = await r.json()
+                            bp_b[sym_s] = {float(p): float(q) for p, q in (d.get("bids") or []) if float(q) > 0}
+                            bp_a[sym_s] = {float(p): float(q) for p, q in (d.get("asks") or []) if float(q) > 0}
+                            bl = sorted(bp_b[sym_s].items(), key=lambda kv: kv[0], reverse=True)[:12]
+                            al = sorted(bp_a[sym_s].items(), key=lambda kv: kv[0])[:12]
+                            if bl and al and bl[0][0] <= al[0][0]:
+                                B.books[sym_s]["bp"] = dict(bids=bl, asks=al, t=now_ms())
+                                BOOK_WAKE.set()
+                except Exception:
+                    pass
+
+            async with V.session().ws_connect(bp_ws_url, heartbeat=20, timeout=10) as ws:
+                B.ws_conn["bp"] = True
+                B.ws_msg_t["bp"] = now_ms()
+                params = [f"depth.200ms.{sp['symbol']}" for sp in V.bp_spec.values()]
+                await ws.send_json({"method": "SUBSCRIBE", "params": params})
+                # Seed initial full snapshots right after subscribing
+                await asyncio.gather(*(seed_one(s) for s in list(V.bp_spec)), return_exceptions=True)
+
+                async def keep_quiet_fresh():
+                    while True:
+                        await asyncio.sleep(15.0)
+                        t_c = now_ms()
+                        stale = [s for s in list(V.bp_spec) if t_c - (B.books[s].get("bp") or {}).get("t", 0) > 18_000]
+                        if stale:
+                            await asyncio.gather(*(seed_one(s) for s in stale), return_exceptions=True)
+
+                fresh_task = asyncio.create_task(keep_quiet_fresh())
+                try:
+                    async for msg in ws:
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            continue
+                        t_now = now_ms()
+                        B.ws_msg_t["bp"] = t_now
+                        raw = json.loads(msg.data)
+                        d = raw.get("data") or {}
+                        if d.get("e") != "depth":
+                            continue
+                        sym = V.bp_sym_to_base.get(d.get("s"))
+                        if not sym:
+                            continue
+                        for p_s, q_s in (d.get("b") or []):
+                            px, sz = finite(p_s), finite(q_s)
+                            if px is None or sz is None:
+                                continue
+                            if sz <= 0:
+                                bp_b[sym].pop(px, None)
+                            else:
+                                bp_b[sym][px] = sz
+                        for p_s, q_s in (d.get("a") or []):
+                            px, sz = finite(p_s), finite(q_s)
+                            if px is None or sz is None:
+                                continue
+                            if sz <= 0:
+                                bp_a[sym].pop(px, None)
+                            else:
+                                bp_a[sym][px] = sz
+                        bl = sorted(bp_b[sym].items(), key=lambda kv: kv[0], reverse=True)[:12]
+                        al = sorted(bp_a[sym].items(), key=lambda kv: kv[0])[:12]
+                        if bl and al:
+                            if bl[0][0] <= al[0][0]:
+                                B.books[sym]["bp"] = dict(bids=bl, asks=al, t=t_now)
+                                BOOK_WAKE.set()
+                            elif t_now - last_reseed.get(sym, 0) > 3000:
+                                last_reseed[sym] = t_now
+                                asyncio.create_task(seed_one(sym))
+                finally:
+                    fresh_task.cancel()
         except Exception as e:
-            log.warning("poll_bp_books: %s", e)
-        await asyncio.sleep(1.0)
+            log.warning("ws_bp: %s", e)
+        finally:
+            B.ws_conn["bp"] = False
+        await asyncio.sleep(1.5)
 
 
-async def poll_ondo_books():
-    """Fast 14ms-RTT Ondo Perps orderbook poller across all 20 enabled US stock perpetuals."""
+async def ws_ondo():
+    """Real-time Ondo Perps WebSocket depthBooksPerps full-snapshot stream across all 20 US stock perpetuals."""
+    ondo_ws_url = ENV("ONDO_WS_URL", "wss://api.ondoperps.xyz/ws")
     await asyncio.sleep(1.0)
     while True:
         try:
-            if V.ondo_spec:
-                syms = [s for s in SYM_ORDER if s in V.ondo_spec and s in enabled_set()]
-                for i in range(0, len(syms), 6):
-                    batch = syms[i:i + 6]
-                    await asyncio.gather(*(V.refresh_one_book(s, "ondo") for s in batch), return_exceptions=True)
-                    BOOK_WAKE.set()
-                    await asyncio.sleep(0.15)
+            if not V.ondo_spec:
+                await asyncio.sleep(1.5)
+                continue
+            async with V.session().ws_connect(ondo_ws_url, headers={"User-Agent": "anth-bot/1.0"}, heartbeat=20, timeout=10) as ws:
+                B.ws_conn["ondo"] = True
+                B.ws_msg_t["ondo"] = now_ms()
+                mkts = [sp["market"] for sp in V.ondo_spec.values()]
+                await ws.send_json({"op": "subscribe", "channel": "depthBooksPerps", "markets": mkts, "limit": 12})
+
+                async def ping_and_fresh():
+                    while True:
+                        await asyncio.sleep(15.0)
+                        try:
+                            await ws.send_json({"op": "ping"})
+                        except Exception:
+                            return
+                        t_c = now_ms()
+                        stale = [s for s in list(V.ondo_spec) if t_c - (B.books[s].get("ondo") or {}).get("t", 0) > 18_000]
+                        if stale:
+                            await asyncio.gather(*(V.refresh_one_book(s, "ondo") for s in stale), return_exceptions=True)
+
+                pf_task = asyncio.create_task(ping_and_fresh())
+                try:
+                    async for msg in ws:
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            continue
+                        t_now = now_ms()
+                        B.ws_msg_t["ondo"] = t_now
+                        raw = json.loads(msg.data)
+                        if raw.get("type") != "update" or raw.get("channel") != "depthBooksPerps":
+                            continue
+                        rows = raw.get("data") or []
+                        for bk in (rows if isinstance(rows, list) else [rows]):
+                            if not isinstance(bk, dict):
+                                continue
+                            sym = V.ondo_mkt_to_base.get(bk.get("market"))
+                            if not sym:
+                                continue
+                            bl = sorted(((float(p), float(q)) for p, q in (bk.get("bids") or []) if float(q) > 0), key=lambda x: x[0], reverse=True)[:12]
+                            al = sorted(((float(p), float(q)) for p, q in (bk.get("asks") or []) if float(q) > 0), key=lambda x: x[0])[:12]
+                            if bl and al and bl[0][0] <= al[0][0]:
+                                B.books[sym]["ondo"] = dict(bids=bl, asks=al, t=t_now)
+                                BOOK_WAKE.set()
+                finally:
+                    pf_task.cancel()
         except Exception as e:
-            log.warning("poll_ondo_books: %s", e)
-        await asyncio.sleep(1.0)
+            log.warning("ws_ondo: %s", e)
+        finally:
+            B.ws_conn["ondo"] = False
+        await asyncio.sleep(1.5)
 
 
 async def keep_connections_warm():
@@ -6417,20 +6592,20 @@ def wallets_view():
         elif wid == "edgex":
             es = [s for s in SYM_ORDER if s in V.edgex_spec]
             on = sum(1 for s in es if B.fresh(s, "edgex", t))
-            tot = len(es) or 18
-            fee = f"Maker 0.0392% | Taker {venue_fee_pct('edgex'):.4f}% | 23ms直连"
+            tot = len(es) or 17
+            fee = f"Maker 0.0392% | Taker {venue_fee_pct('edgex'):.4f}% | WS实时推流"
             ws_ok = B.ws_healthy("edgex", t)
         elif wid == "bp":
             bs = [s for s in SYM_ORDER if s in V.bp_spec]
             on = sum(1 for s in bs if B.fresh(s, "bp", t))
             tot = len(bs) or 16
-            fee = f"Maker {V.bp_maker_pct:.2f}% | Taker {V.bp_taker_pct:.2f}% | 28ms直连"
+            fee = f"Maker {V.bp_maker_pct:.2f}% | Taker {V.bp_taker_pct:.2f}% | WS实时推流"
             ws_ok = B.ws_healthy("bp", t)
         elif wid == "ondo":
             os_l = [s for s in SYM_ORDER if s in V.ondo_spec]
             on = sum(1 for s in os_l if B.fresh(s, "ondo", t))
             tot = len(os_l) or 20
-            fee = f"Maker {V.ondo_maker_pct:.2f}% | Taker {V.ondo_taker_pct:.2f}% | 14ms直连"
+            fee = f"Maker {V.ondo_maker_pct:.2f}% | Taker {V.ondo_taker_pct:.2f}% | WS实时推流"
             ws_ok = B.ws_healthy("ondo", t)
         else:
             on = sum(1 for s in SYM_ORDER if B.fresh(s, "lt", t))
@@ -6548,7 +6723,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v8.3-ondo",
+        engine="equity-multi-v8.4-full-ws",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
@@ -6736,9 +6911,9 @@ async def main():
         ws_hl(), poll_hl_stale(),
         ws_lt(),
         ws_aster(),
-        poll_edgex_books(),
-        poll_bp_books(),
-        poll_ondo_books(),
+        ws_edgex(),
+        ws_bp(),
+        ws_ondo(),
         keep_connections_warm(),
         poll_balances(),
         engine(),
