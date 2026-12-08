@@ -143,6 +143,8 @@ SYMBOLS = [
     dict(sym="SKHY",  label="SKHY",  arcus="SKHY-USD",  arcus_id=44, xyz="xyz:SKHY",  io=None, lt_id=216,   aster="SKHYUSDT", edgex=None,       bp="SKHY.US_USDC_PERP",  ondo="SKHY-USD.P"),
     dict(sym="HOOD",  label="HOOD",  arcus="HOOD-USD",  arcus_id=18, xyz="xyz:HOOD",  io=None, lt_id=108,   aster="HOODUSDT", edgex="HOODUSDC", bp="HOOD.US_USDC_PERP",  ondo="HOOD-USD.P"),
     dict(sym="NBIS",  label="NBIS",  arcus="NBIS-USD",  arcus_id=46, xyz="xyz:NBIS",  io=None, lt_id=189,   aster="NBISUSDT", edgex=None,       bp=None,                 ondo="NBIS-USD.P"),
+    dict(sym="XAU",   label="XAU黄金", arcus=None,      arcus_id=None, xyz=None,      io=None, lt_id=92,    aster="XAUUSDT",  edgex="XAUUSDC",  bp=None,                 ondo="XAU-USD.P"),
+    dict(sym="PAXG",  label="PAXG黄金", arcus=None,     arcus_id=None, xyz=None,      io=None, lt_id=48,    aster="PAXGUSDT", edgex=None,       bp="PAXG_USDC_PERP",     ondo=None),
 ]
 
 SYM_MAP = {s["sym"]: s for s in SYMBOLS}
@@ -6574,8 +6576,8 @@ def wallets_view():
     for wid in WALLETS:
         w = WAL[wid]
         if wid == "arcus":
-            on = sum(1 for s in SYM_ORDER if B.fresh(s, "arcus", t))
-            tot = len(SYM_ORDER)
+            on = sum(1 for m in SYMBOLS if m.get("arcus") and B.fresh(m["sym"], "arcus", t))
+            tot = sum(1 for m in SYMBOLS if m.get("arcus"))
             fee = "ANT 0.0112% | 美股 0.0225% | WS下单"
             ws_ok = B.ws_healthy("arcus", t)
         elif wid == "hl":
@@ -6723,7 +6725,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v8.4-full-ws",
+        engine="equity-multi-v8.5-gold",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
