@@ -1335,55 +1335,70 @@ class MultiClients:
         key = (sym, vid)
         if self._lev_cache.get(key) == lev:
             return True
+        tiers = []
+        for lv_cand in (lev, 5, 3, 2):
+            if lv_cand <= lev and lv_cand not in tiers:
+                tiers.append(lv_cand)
         try:
             if vid in ("xyz", "io"):
                 coin = SYM_MAP[sym][vid]
                 max_lv = (self.hl_spec.get(coin) or {}).get("max_lev", 10)
-                use_lv = min(lev, max_lv)
-                r = await asyncio.to_thread(self.hl.update_leverage, use_lv, coin, False)
-                if isinstance(r, dict) and r.get("status") == "ok":
-                    self._lev_cache[key] = lev
-                    if not quiet:
-                        S.note("sys", f"HL {coin} 杠杆已设 {use_lv}x 逐仓")
-                    return True
+                last_r = None
+                for lv_try in [x for x in tiers if x <= max_lv] or [min(lev, max_lv)]:
+                    r = await asyncio.to_thread(self.hl.update_leverage, lv_try, coin, False)
+                    last_r = r
+                    if isinstance(r, dict) and r.get("status") == "ok":
+                        self._lev_cache[key] = lev
+                        if not quiet:
+                            S.note("sys", f"HL {coin} 杠杆已设 {lv_try}x 逐仓" + (f" (原目标{lev}x降档)" if lv_try < lev else ""))
+                        return True
                 if not quiet:
-                    S.note("err", f"HL {coin} 杠杆失败: {str(r)[:160]}")
+                    S.note("err", f"HL {coin} 杠杆失败: {str(last_r)[:160]}")
                 return False
             if vid == "lt":
                 mid = SYM_MAP[sym]["lt_id"]
-                _, resp, err = await self.lt.update_leverage(mid, self.lt.CROSS_MARGIN_MODE, lev)
-                if not err and (resp is None or getattr(resp, "code", 200) == 200):
-                    self._lev_cache[key] = lev
-                    if not quiet:
-                        S.note("sys", f"Lighter {sym}(#{mid}) 杠杆已设 {lev}x 全仓")
-                    return True
+                last_err = None
+                for lv_try in tiers:
+                    _, resp, err = await self.lt.update_leverage(mid, self.lt.CROSS_MARGIN_MODE, lv_try)
+                    last_err = err
+                    if not err and (resp is None or getattr(resp, "code", 200) == 200):
+                        self._lev_cache[key] = lev
+                        if not quiet:
+                            S.note("sys", f"Lighter {sym}(#{mid}) 杠杆已设 {lv_try}x 全仓" + (f" (原目标{lev}x降档)" if lv_try < lev else ""))
+                        return True
                 if not quiet:
-                    S.note("err", f"Lighter {sym}(#{mid}) 杠杆失败: {err}")
+                    S.note("err", f"Lighter {sym}(#{mid}) 杠杆失败: {last_err}")
                 return False
             if vid == "aster":
                 asym = SYM_MAP[sym]["aster"]
-                st_c, resp = await self._aster_req("POST", "/fapi/v3/leverage", {"symbol": asym, "leverage": str(lev)})
-                if st_c == 200:
-                    self._lev_cache[key] = lev
-                    if not quiet:
-                        S.note("sys", f"Aster {asym} 杠杆已设 {lev}x")
-                    return True
+                last_st, last_resp = 0, None
+                for lv_try in tiers:
+                    st_c, resp = await self._aster_req("POST", "/fapi/v3/leverage", {"symbol": asym, "leverage": str(lv_try)})
+                    last_st, last_resp = st_c, resp
+                    if st_c == 200:
+                        self._lev_cache[key] = lev
+                        if not quiet:
+                            S.note("sys", f"Aster {asym} 杠杆已设 {lv_try}x" + (f" (原目标{lev}x降档)" if lv_try < lev else ""))
+                        return True
                 if not quiet:
-                    S.note("err", f"Aster {asym} 杠杆失败({st_c}): {str(resp)[:160]}")
+                    S.note("err", f"Aster {asym} 杠杆失败({last_st}): {str(last_resp)[:160]}")
                 return False
             if vid == "ondo":
                 sp = self.ondo_spec.get(sym)
                 if not sp:
                     return False
-                lv_use = min(int(lev), int(sp.get("max_lev", 10)))
-                st_c, resp = await self._ondo_req("POST", "/v1/perps/leverage", {"market": sp["market"], "leverage": str(lv_use)})
-                if st_c == 200 and isinstance(resp, dict) and resp.get("success"):
-                    self._lev_cache[key] = lev
-                    if not quiet:
-                        S.note("sys", f"Ondo {sp['market']} 杠杆已设 {lv_use}x")
-                    return True
+                max_lv = int(sp.get("max_lev", 10))
+                last_st, last_resp = 0, None
+                for lv_try in [x for x in tiers if x <= max_lv] or [min(lev, max_lv)]:
+                    st_c, resp = await self._ondo_req("POST", "/v1/perps/leverage", {"market": sp["market"], "leverage": str(lv_try)})
+                    last_st, last_resp = st_c, resp
+                    if st_c == 200 and isinstance(resp, dict) and resp.get("success"):
+                        self._lev_cache[key] = lev
+                        if not quiet:
+                            S.note("sys", f"Ondo {sp['market']} 杠杆已设 {lv_try}x" + (f" (原目标{lev}x降档)" if lv_try < lev else ""))
+                        return True
                 if not quiet:
-                    S.note("err", f"Ondo {sp['market']} 杠杆失败({st_c}): {str(resp)[:160]}")
+                    S.note("err", f"Ondo {sp['market']} 杠杆失败({last_st}): {str(last_resp)[:160]}")
                 return False
         except Exception as e:
             if not quiet:
@@ -6742,7 +6757,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v8.6.1-save-fix",
+        engine="equity-multi-v8.6.2-lev-fallback",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
