@@ -29,6 +29,7 @@ import math
 import os
 import secrets
 import statistics
+import threading
 import time
 import traceback
 import urllib.parse
@@ -467,44 +468,56 @@ class State:
         except Exception as e:
             log.warning("State load warning: %s", e)
 
-    def save(self):
+    def _snapshot_json(self) -> str:
         cutoff = now_ms() - 3 * 3600 * 1000
         clean_buckets = {
-            k: {str(ts): round(v, 3) for ts, v in m.items() if ts >= cutoff}
-            for k, m in self.buckets.items()
+            k: {str(ts): round(v, 3) for ts, v in list(m.items()) if ts >= cutoff}
+            for k, m in list(self.buckets.items())
             if m
         }
         payload = dict(
             mode=self.mode,
-            cfg=self.cfg,
+            cfg=dict(self.cfg),
             pos=self.pos,
-            positions=self.positions,
+            positions=list(self.positions),
             entryIntent=self.entryIntent,
-            single_legs=[{k: v for k, v in sl.items() if not str(k).startswith("_")} for sl in self.single_legs],
-            recoveries=self.recoveries[-500:],
-            trades=self.trades[-500:],
-            olog=self.olog[-250:],
+            single_legs=[{k: v for k, v in sl.items() if not str(k).startswith("_")} for sl in list(self.single_legs)],
+            recoveries=list(self.recoveries[-500:]),
+            trades=list(self.trades[-500:]),
+            olog=list(self.olog[-250:]),
             buckets=clean_buckets,
             perf=dict(
-                opens=self.perf["opens"][-200:],
-                legs={v: self.perf["legs"][v][-300:] for v in ALL_VENUES},
+                opens=list(self.perf["opens"][-200:]),
+                legs={v: list(self.perf["legs"].get(v, [])[-300:]) for v in ALL_VENUES},
             ),
             alert=self.alert,
-            loss=self.loss,
+            loss=dict(self.loss),
         )
-        tmp = STATE_F.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except Exception:
-            pass
-        os.replace(tmp, STATE_F)
+        return json.dumps(payload, ensure_ascii=False)
+
+    def _write_json(self, raw: str):
+        lock = getattr(self, "_save_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._save_lock = lock
+        with lock:
+            tmp = STATE_F.with_suffix(".json.tmp")
+            tmp.write_text(raw, encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except Exception:
+                pass
+            os.replace(tmp, STATE_F)
+
+    def save(self):
+        self._write_json(self._snapshot_json())
 
     def save_async(self):
-        """Non-blocking background state save for hot order-dispatch paths (saves 15-50ms per order!)."""
+        """Non-blocking background state save for hot order-dispatch paths (thread-safe snapshot + locked disk write)."""
         try:
+            raw = self._snapshot_json()
             loop = asyncio.get_running_loop()
-            loop.create_task(asyncio.to_thread(self.save))
+            loop.create_task(asyncio.to_thread(self._write_json, raw))
         except Exception:
             self.save()
 
@@ -6729,7 +6742,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v8.6-gold-cross",
+        engine="equity-multi-v8.6.1-save-fix",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
