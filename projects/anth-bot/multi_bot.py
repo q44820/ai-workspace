@@ -143,8 +143,8 @@ SYMBOLS = [
     dict(sym="SKHY",  label="SKHY",  arcus="SKHY-USD",  arcus_id=44, xyz="xyz:SKHY",  io=None, lt_id=216,   aster="SKHYUSDT", edgex=None,       bp="SKHY.US_USDC_PERP",  ondo="SKHY-USD.P"),
     dict(sym="HOOD",  label="HOOD",  arcus="HOOD-USD",  arcus_id=18, xyz="xyz:HOOD",  io=None, lt_id=108,   aster="HOODUSDT", edgex="HOODUSDC", bp="HOOD.US_USDC_PERP",  ondo="HOOD-USD.P"),
     dict(sym="NBIS",  label="NBIS",  arcus="NBIS-USD",  arcus_id=46, xyz="xyz:NBIS",  io=None, lt_id=189,   aster="NBISUSDT", edgex=None,       bp=None,                 ondo="NBIS-USD.P"),
-    dict(sym="XAU",   label="XAU黄金", arcus=None,      arcus_id=None, xyz=None,      io=None, lt_id=92,    aster="XAUUSDT",  edgex="XAUUSDC",  bp=None,                 ondo="XAU-USD.P"),
-    dict(sym="PAXG",  label="PAXG黄金", arcus=None,     arcus_id=None, xyz=None,      io=None, lt_id=48,    aster="PAXGUSDT", edgex=None,       bp="PAXG_USDC_PERP",     ondo=None),
+    dict(sym="XAU",   label="XAU黄金", arcus=None,      arcus_id=None, xyz=None,      io=None, lt_id=92,    aster="XAUUSDT",  edgex="XAUUSDC",  bp="PAXG_USDC_PERP",     ondo="XAU-USD.P"),
+    dict(sym="PAXG",  label="PAXG黄金", arcus=None,     arcus_id=None, xyz=None,      io=None, lt_id=48,    aster="PAXGUSDT", edgex=None,       bp=None,                 ondo=None),
 ]
 
 SYM_MAP = {s["sym"]: s for s in SYMBOLS}
@@ -165,6 +165,7 @@ ACTIVE_TRADE_VENUES = ("arcus", "lt", "aster", "edgex", "bp", "ondo")
 WALLETS = ("arcus", "hl", "lt", "aster", "edgex", "bp", "ondo")
 ACTIVE_WALLETS = ("arcus", "hl", "lt", "aster", "edgex", "bp", "ondo")
 ETF_HALF_SYMS = frozenset(("QQQ", "SPY"))
+GOLD_FAMILY = frozenset(("XAU", "PAXG"))
 CORE_BLUECHIP_SYMS = ["QQQ", "SPY", "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA"]
 VENUE_SHORT = {"arcus": "Arcus", "xyz": "HL-xyz", "io": "HL-io", "lt": "Lighter", "aster": "Aster", "edgex": "EdgeX", "bp": "Backpack", "ondo": "Ondo"}
 WALLET_LABELS = {"arcus": "Arcus", "hl": "Hyperliquid (xyz)", "lt": "Lighter", "aster": "Aster", "edgex": "EdgeX", "bp": "Backpack", "ondo": "Ondo Perps"}
@@ -563,7 +564,10 @@ def max_util_frac() -> float:
 
 
 def held_sym_set() -> set:
-    return {p["sym"] for p in S.positions} | {sl["sym"] for sl in getattr(S, "single_legs", [])}
+    s = {p["sym"] for p in S.positions} | {sl["sym"] for sl in getattr(S, "single_legs", [])}
+    if s & GOLD_FAMILY:
+        s |= GOLD_FAMILY
+    return s
 
 
 def enabled_set():
@@ -6725,7 +6729,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v8.5-gold",
+        engine="equity-multi-v8.6-gold-cross",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
