@@ -6278,7 +6278,21 @@ async def close_pair_trade(p: dict, reason: str, est_bp_net: float = 0.0, min_re
                 S.save()
                 return
         if first_qty:
-            await submit_close_leg(p, journal, second, positions[second], min(first_qty, qty), references[second], slip)
+            # v8.9.2 Naked Close Leg-2 Protection: refresh live BBO, use >=18bp IOC protection so Leg 2 fills on shot 1,
+            # and retry in 200ms (not 3000ms) if still partially unfilled.
+            b2_now, a2_now, _ = B.top(sym, second)
+            ref2_live = (a2_now if positions[second] < 0 else b2_now) or references[second]
+            leg2_slip = max(float(slip), 18.0)
+            want2 = min(first_qty, qty)
+            sec_att = await submit_close_leg(p, journal, second, positions[second], want2, ref2_live, leg2_slip)
+            rem2 = round(want2 - float(sec_att.get("filled") or 0.0), 8)
+            if rem2 > 1e-4 and sec_att.get("terminal"):
+                await asyncio.sleep(0.20)
+                b2_r, a2_r, _ = B.top(sym, second)
+                ref2_r = (a2_r if positions[second] < 0 else b2_r) or ref2_live
+                rem_pos2 = (positions[second] + float(sec_att.get("filled") or 0.0)) if positions[second] < 0 else (positions[second] - float(sec_att.get("filled") or 0.0))
+                await submit_close_leg(p, journal, second, rem_pos2, rem2, ref2_r, 35.0)
+                journal["retryAt"] = now_ms() + 300
 
     await asyncio.sleep(0.35)
     try:
@@ -6290,7 +6304,7 @@ async def close_pair_trade(p: dict, reason: str, est_bp_net: float = 0.0, min_re
         await refresh_close_receipts(p, journal)
         await finish_close(p, journal)
     else:
-        journal["retryAt"] = now_ms() + 1000
+        journal["retryAt"] = now_ms() + (300 if abs(abs(after[0]) - abs(after[1])) > 1e-4 else 1000)
         S.save()
 
 
@@ -6874,7 +6888,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v8.9.1-ondo-restore",
+        engine="equity-multi-v8.9.2-fast-close-leg2",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
