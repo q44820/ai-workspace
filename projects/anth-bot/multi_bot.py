@@ -164,7 +164,7 @@ LT_ID_TO_BASE = {s["lt_id"]: s["sym"] for s in SYMBOLS if s.get("lt_id") is not 
 ASTER_SYM_TO_BASE = {s["aster"]: s["sym"] for s in SYMBOLS if s.get("aster")}
 
 ALL_VENUES = ("arcus", "xyz", "io", "lt", "aster", "edgex", "bp", "ondo")
-ACTIVE_TRADE_VENUES = ("arcus", "lt", "aster", "edgex", "bp")
+ACTIVE_TRADE_VENUES = ("arcus", "lt", "aster", "edgex", "bp", "ondo")
 WALLETS = ("arcus", "hl", "lt", "aster", "edgex", "bp", "ondo")
 ACTIVE_WALLETS = ("arcus", "hl", "lt", "aster", "edgex", "bp", "ondo")
 ETF_HALF_SYMS = frozenset(("QQQ", "SPY"))
@@ -5452,6 +5452,8 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         first_vid, leg1_why = choose_leg1(sym, va, vb, t2)
         if "xyz" in (va, vb):
             first_vid, leg1_why = "xyz", "v7.5 HL-xyz先手(避800ms减速带单腿)"
+        elif "ondo" in (va, vb):
+            first_vid, leg1_why = "ondo", "v8.9 Ondo先手(避尾部1-2s抖动单腿)"
         ev2_net = float(ev2["netDev"])
 
     ref_a = float(ev2["vwapA"])
@@ -5535,7 +5537,7 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     q_cap = min(q_dec, 4)
     dust_tol = max(10 ** (-min(q_dec, 3)), 0.002)
 
-    if (not is_maker_track) and ("xyz" not in (leg1, leg2)):
+    if (not is_maker_track) and ("xyz" not in (leg1, leg2)) and ("ondo" not in (leg1, leg2)):
         # v7.4 Ultra-Fast Parallel Dual-Leg IOC (for non-HL-xyz fast venues: Arcus/Aster/Lighter/EdgeX)
         second = entry_order_intent(intent, "opening", leg2, qty, buy2, "IOC", persist=False)
         second["feePct"] = entry_order_fee(sym, leg2, False)
@@ -6872,7 +6874,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v8.9-async-wal-fast",
+        engine="equity-multi-v8.9.1-ondo-restore",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
