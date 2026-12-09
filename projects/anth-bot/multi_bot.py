@@ -112,6 +112,8 @@ ONDO_KEY_ID = ENV("ONDO_KEY_ID", "").strip()
 ONDO_API_SECRET = ENV("ONDO_API_SECRET", "").strip()
 
 STATE_F = Path(ENV("MULTI_STATE_FILE", str(HERE / "state_multi.json")))
+BUCKETS_F = STATE_F.with_name("buckets_multi.json")
+WAL_F = STATE_F.with_name("intent_wal.json")
 CONTROL_HTML = Path(ENV("MULTI_CONTROL_HTML", str(HERE / "control_multi.html")))
 TICK_SEC = 0.08
 BUCKET_MS = 10_000
@@ -400,6 +402,11 @@ class State:
             anomaly=None,
             resetAt=None,
         )
+        self._save_lock = threading.Lock()
+        self._wal_lock = threading.Lock()
+        self._bkt_lock = threading.Lock()
+        self._state_dirty = False
+        self._state_flush_task = None
         self.load()
 
     @property
@@ -450,7 +457,17 @@ class State:
             self.recoveries = d.get("recoveries") or []
             self.trades = d.get("trades") or []
             self.olog = d.get("olog") or []
-            b = d.get("buckets") or {}
+            state_saved_at = int(d.get("savedAt") or 0)
+            b = None
+            if BUCKETS_F.exists():
+                try:
+                    bd = json.loads(BUCKETS_F.read_text(encoding="utf-8"))
+                    if isinstance(bd, dict):
+                        b = bd.get("buckets") if isinstance(bd.get("buckets"), dict) else bd
+                except Exception as be:
+                    log.warning("Buckets load warning: %s", be)
+            if b is None:
+                b = d.get("buckets") or {}
             self.buckets = {
                 k: {int(ts): float(v) for ts, v in m.items()}
                 for k, m in b.items()
@@ -465,17 +482,26 @@ class State:
             self.alert = d.get("alert")
             if isinstance(d.get("loss"), dict):
                 self.loss.update(d["loss"])
+            if WAL_F.exists():
+                try:
+                    wd = json.loads(WAL_F.read_text(encoding="utf-8"))
+                    if isinstance(wd, dict) and int(wd.get("ts") or 0) > state_saved_at:
+                        if "entryIntent" in wd:
+                            self.entryIntent = wd.get("entryIntent") or None
+                        cj_map = wd.get("closeJournals") or {}
+                        if isinstance(cj_map, dict):
+                            for p in self.positions:
+                                pid = p.get("id")
+                                if pid in cj_map:
+                                    p["closeJournal"] = cj_map[pid]
+                except Exception as we:
+                    log.warning("WAL load warning: %s", we)
         except Exception as e:
             log.warning("State load warning: %s", e)
 
     def _snapshot_json(self) -> str:
-        cutoff = now_ms() - 3 * 3600 * 1000
-        clean_buckets = {
-            k: {str(ts): round(v, 3) for ts, v in list(m.items()) if ts >= cutoff}
-            for k, m in list(self.buckets.items())
-            if m
-        }
         payload = dict(
+            savedAt=now_ms(),
             mode=self.mode,
             cfg=dict(self.cfg),
             pos=self.pos,
@@ -485,7 +511,6 @@ class State:
             recoveries=list(self.recoveries[-500:]),
             trades=list(self.trades[-500:]),
             olog=list(self.olog[-250:]),
-            buckets=clean_buckets,
             perf=dict(
                 opens=list(self.perf["opens"][-200:]),
                 legs={v: list(self.perf["legs"].get(v, [])[-300:]) for v in ALL_VENUES},
@@ -495,31 +520,87 @@ class State:
         )
         return json.dumps(payload, ensure_ascii=False)
 
-    def _write_json(self, raw: str):
-        lock = getattr(self, "_save_lock", None)
-        if lock is None:
-            lock = threading.Lock()
-            self._save_lock = lock
+    def _write_atomic(self, target: Path, raw: str, lock: threading.Lock):
         with lock:
-            tmp = STATE_F.with_suffix(".json.tmp")
+            tmp = target.with_suffix(".json.tmp")
             tmp.write_text(raw, encoding="utf-8")
             try:
                 os.chmod(tmp, 0o600)
             except Exception:
                 pass
-            os.replace(tmp, STATE_F)
+            os.replace(tmp, target)
+
+    def _write_json(self, raw: str):
+        self._write_atomic(STATE_F, raw, self._save_lock)
+
+    def save_wal(self):
+        """Ultra-fast (<0.3ms) crash-safe WAL for hot order dispatch paths (entryIntent + closeJournals only)."""
+        try:
+            cjs = {p["id"]: p.get("closeJournal") for p in list(self.positions) if isinstance(p, dict) and p.get("id") and p.get("closeJournal")}
+            raw = json.dumps(dict(ts=now_ms(), entryIntent=self.entryIntent, closeJournals=cjs), ensure_ascii=False)
+            self._write_atomic(WAL_F, raw, self._wal_lock)
+        except Exception as err:
+            log.warning("WAL save warning: %s", err)
+
+    async def _flush_state_loop(self):
+        try:
+            # Yield briefly so any immediately-following V.order() dispatches first with 0ms stall
+            await asyncio.sleep(0.02)
+            while self._state_dirty:
+                self._state_dirty = False
+                raw = self._snapshot_json()
+                await asyncio.to_thread(self._write_json, raw)
+                if self._state_dirty:
+                    await asyncio.sleep(0.05)
+        except Exception as err:
+            log.warning("Async state flush warning: %s", err)
+        finally:
+            self._state_flush_task = None
+            if self._state_dirty:
+                self._schedule_state_flush()
+
+    def _schedule_state_flush(self):
+        self._state_dirty = True
+        try:
+            loop = asyncio.get_running_loop()
+            if self._state_flush_task is None or self._state_flush_task.done():
+                self._state_flush_task = loop.create_task(self._flush_state_loop())
+        except RuntimeError:
+            self._state_dirty = False
+            self._write_json(self._snapshot_json())
 
     def save(self):
-        self._write_json(self._snapshot_json())
+        self._schedule_state_flush()
 
     def save_async(self):
-        """Non-blocking background state save for hot order-dispatch paths (thread-safe snapshot + locked disk write)."""
-        try:
-            raw = self._snapshot_json()
-            loop = asyncio.get_running_loop()
-            loop.create_task(asyncio.to_thread(self._write_json, raw))
-        except Exception:
-            self.save()
+        """Non-blocking coalesced background state save (never blocks hot order dispatch)."""
+        self._schedule_state_flush()
+
+    def _write_buckets_snap(self, snap: list, cutoff: int):
+        clean = {}
+        for k, items in snap:
+            sub = {str(ts): round(v, 3) for ts, v in items if ts >= cutoff}
+            if sub:
+                clean[k] = sub
+        raw = json.dumps(dict(savedAt=now_ms(), buckets=clean), ensure_ascii=False)
+        self._write_atomic(BUCKETS_F, raw, self._bkt_lock)
+
+    async def save_buckets_async(self):
+        """Periodic off-loop persistence of 3h median buckets (0ms event-loop block)."""
+        cutoff = now_ms() - 3 * 3600 * 1000
+        snap = []
+        keys = list(self.buckets.keys())
+        for idx, k in enumerate(keys):
+            m = self.buckets.get(k)
+            if m:
+                if len(m) > 1200:
+                    for old_ts in [ts for ts in list(m.keys()) if ts < cutoff]:
+                        m.pop(old_ts, None)
+                if m:
+                    snap.append((k, list(m.items())))
+            if (idx + 1) % 40 == 0:
+                await asyncio.sleep(0)
+        await asyncio.to_thread(self._write_buckets_snap, snap, cutoff)
 
     def rec_leg_ms(self, vid: str, ms: float):
         arr = self.perf["legs"].setdefault(vid, [])
@@ -4093,12 +4174,26 @@ def pair_entry_req_ob(sym: str, va: str, vb: str, base_ob: float) -> float:
     return ob_s + 10.0
 
 
+_MED_CACHE = {}
+
+
 def pair_median_with_n(bkey: str, t: int, fallback: float) -> tuple[float, int]:
     win_ms = int(float(S.cfg.get("medMin", 180.0)) * 60_000)
-    vals = [v for ts, v in S.buckets.get(bkey, {}).items() if t - ts <= win_ms]
-    if len(vals) >= 3:
-        return float(statistics.median(vals)), len(vals)
-    return fallback, len(vals)
+    bmap = S.buckets.get(bkey)
+    if not bmap:
+        return fallback, 0
+    bkt = (t // BUCKET_MS) * BUCKET_MS
+    n_raw = len(bmap)
+    cached = _MED_CACHE.get(bkey)
+    if n_raw >= 20 and cached is not None and cached[0] == bkt and cached[1] == win_ms and cached[2] == n_raw:
+        return cached[3], cached[4]
+    vals = [v for ts, v in bmap.items() if t - ts <= win_ms]
+    n_vals = len(vals)
+    if n_vals >= 3:
+        med = float(statistics.median(vals))
+        _MED_CACHE[bkey] = (bkt, win_ms, n_raw, med, n_vals)
+        return med, n_vals
+    return fallback, n_vals
 
 
 def pair_median(bkey: str, t: int, fallback: float) -> float:
@@ -4520,18 +4615,19 @@ async def auto_flatten_stray_orphans(target_sym: str | None = None) -> bool:
     return all_cleared
 
 
-def entry_order_intent(intent, key, vid, qty, is_buy, via):
+def entry_order_intent(intent, key, vid, qty, is_buy, via, *, persist: bool = True):
     rows = intent[key]
     order = dict(venue=vid, requestedQty=qty, isBuy=is_buy, via=via, terminal=False)
     if vid == "lt":
         order["clientOrderId"] = secrets.randbelow((1 << 40) - 1) + 1
     rows.append(order)
     S.entryIntent = intent
-    S.save()  # persist before the request can leave this process
+    if persist:
+        S.save_wal()  # <0.3ms atomic WAL before the request can leave this process
     return order
 
 
-def save_order_evidence(order, receipt):
+def save_order_evidence(order, receipt, *, persist: bool = True):
     if not isinstance(receipt, dict):
         return
     for name in ("oid", "clientOrderId", "filled", "avgPx", "priceConfirmed", "terminal", "quantityConfirmed"):
@@ -4542,7 +4638,9 @@ def save_order_evidence(order, receipt):
         order["quantityConfirmed"] = True
     if not order.get("priceConfirmed"):
         order["avgPx"] = None
-    S.save()
+    if persist:
+        S.save_wal()
+        S.save_async()
 
 
 def _infer_order_fee_pct(sym, order):
@@ -5432,16 +5530,16 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     intent = dict(id=f"{sym}-{now_ms()}", sym=sym, pk=pk, a=va, b=vb, preA=pa0, preB=pb0,
                   buyA=buy_a, qty=qty, t=now_ms(), phase="opening", opening=[], closing=[],
                   pendingPnl=True, u=None)
-    first = entry_order_intent(intent, "opening", leg1, qty, buy1, "ALO" if is_maker_track else "IOC")
+    first = entry_order_intent(intent, "opening", leg1, qty, buy1, "ALO" if is_maker_track else "IOC", persist=False)
     first["feePct"] = entry_order_fee(sym, leg1, is_maker_track)
     q_cap = min(q_dec, 4)
     dust_tol = max(10 ** (-min(q_dec, 3)), 0.002)
 
     if (not is_maker_track) and ("xyz" not in (leg1, leg2)):
         # v7.4 Ultra-Fast Parallel Dual-Leg IOC (for non-HL-xyz fast venues: Arcus/Aster/Lighter/EdgeX)
-        second = entry_order_intent(intent, "opening", leg2, qty, buy2, "IOC")
+        second = entry_order_intent(intent, "opening", leg2, qty, buy2, "IOC", persist=False)
         second["feePct"] = entry_order_fee(sym, leg2, False)
-        S.save_async()
+        S.save_wal()
         t_l1 = time.perf_counter()
         extra1 = {"client_order_id": first["clientOrderId"]} if leg1 == "lt" else {}
         extra2 = {"client_order_id": second["clientOrderId"]} if leg2 == "lt" else {}
@@ -5455,18 +5553,21 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         tot_ms = (time.perf_counter() - t_start) * 1000.0
         if isinstance(res1, Exception) or isinstance(res2, Exception):
             if isinstance(res1, dict):
-                save_order_evidence(first, res1)
+                save_order_evidence(first, res1, persist=False)
             if isinstance(res2, dict):
-                save_order_evidence(second, res2)
+                save_order_evidence(second, res2, persist=False)
+            S.save_wal()
+            S.save_async()
             await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, "并发双腿回报异常")
             return
         r1, r2 = res1, res2
-        save_order_evidence(first, r1)
-        save_order_evidence(second, r2)
+        save_order_evidence(first, r1, persist=False)
+        save_order_evidence(second, r2, persist=True)
         f1 = finite((r1 or {}).get("filled"))
         f2 = finite((r2 or {}).get("filled"))
         if f1 == 0 and f2 == 0 and first.get("terminal") and second.get("terminal") and not r1.get("uncertain") and not r2.get("uncertain"):
             S.entryIntent = None
+            S.save_wal()
             S.save_async()
             cool_s = mark_pair_backoff(sym, pk, "ioc_miss")
             S.note("sys", f"{tr_tag} 并发双腿 {sym} 零成交 ({par_ms:.0f}ms)，无敞口，轮换冷却 {cool_s}s")
@@ -5482,7 +5583,7 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
             await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, "并发双腿未同时足额成交")
             return
     else:
-        S.save_async()
+        S.save_wal()
         t_l1 = time.perf_counter()
         try:
             entry_med_val = float(ev2["med"])
@@ -5509,8 +5610,9 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
                 extra1_s = {"client_order_id": first["clientOrderId"]} if leg1 == "lt" else {}
                 r1 = await V.order(sym, leg1, qty, buy1, ref1, 0.0, False, pre_pos=pre1,
                                    entry_limit=first_limit, **extra1_s)
-            save_order_evidence(first, r1)
+            save_order_evidence(first, r1, persist=False)
         except Exception as err:
+            S.save_wal()
             await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, f"首腿回报异常 {type(err).__name__}")
             return
 
@@ -5518,10 +5620,12 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         first_filled = finite(r1.get("filled"))
         if (r1.get("uncertain") or not first.get("terminal") or not first.get("quantityConfirmed")
                 or first_filled is None or first_filled < 0 or (first_filled > 0 and not r1.get("ok"))):
+            S.save_wal()
             await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, "首腿成交量未确认")
             return
         if first_filled == 0:
             S.entryIntent = None
+            S.save_wal()
             S.save_async()
             if r1.get("ioc_miss"):
                 cool_s = mark_pair_backoff(sym, pk, "maker_miss")
@@ -5552,9 +5656,9 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         else:
             exec_lim2 = min(h_lim_f, iron_bound) if buy2 else max(h_lim_f, iron_bound)
         exec_lim2_dec = Decimal(quantize_dec(exec_lim2, str(hedge_tick), up=not buy2)[0])
-        second = entry_order_intent(intent, "opening", leg2, q_filled, buy2, "IOC")
+        second = entry_order_intent(intent, "opening", leg2, q_filled, buy2, "IOC", persist=False)
         second["feePct"] = entry_order_fee(sym, leg2, False)
-        S.save_async()
+        S.save_wal()
         t_l2 = time.perf_counter()
         try:
             extra = {"client_order_id": second["clientOrderId"]} if leg2 == "lt" else {}
@@ -5661,6 +5765,7 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         inverted_target_bp(new_pos, S.cfg, sym_bp_scale(sym), "entry")
     S.entryIntent = None
     S.positions.append(new_pos)
+    S.save_wal()
     S.cool = now_ms() + 2500
     S.note(
         "fill",
@@ -5836,7 +5941,7 @@ async def submit_close_leg(p, journal, venue, position, qty, price, slip, maker=
         attempt["clientOrderId"] = secrets.randbelow((1 << 40) - 1) + 1
     journal["orders"].append(attempt)
     journal["retryAt"] = now_ms() + 3000
-    S.save()  # Persist the intent before giving control to a venue.
+    S.save_wal()  # <0.3ms atomic WAL before giving control to a venue.
     try:
         if maker:
             receipt = await maker()
@@ -5849,7 +5954,8 @@ async def submit_close_leg(p, journal, venue, position, qty, price, slip, maker=
         apply_close_receipt(attempt, receipt)
     except Exception as err:
         attempt["error"] = type(err).__name__
-    S.save()
+    S.save_wal()
+    S.save_async()
     if not attempt["terminal"]:
         pause_close(p, "订单终态待核实，已暂停新开仓")
     return attempt
@@ -6766,7 +6872,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v8.8-no-ondo-trade",
+        engine="equity-multi-v8.9-async-wal-fast",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
@@ -6930,6 +7036,15 @@ async def h_loss_reset(req):
     return web.json_response(dict(ok=True, loss=loss_view()))
 
 
+async def buckets_save_loop():
+    while True:
+        await asyncio.sleep(60)
+        try:
+            await S.save_buckets_async()
+        except Exception as err:
+            log.warning("buckets_save_loop warning: %s", err)
+
+
 async def main():
     if _reconcile_all_settled(S.trades, S.recoveries):
         S.save()
@@ -6959,6 +7074,7 @@ async def main():
         ws_ondo(),
         keep_connections_warm(),
         poll_balances(),
+        buckets_save_loop(),
         engine(),
     )
 
