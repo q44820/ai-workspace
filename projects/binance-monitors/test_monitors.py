@@ -50,7 +50,12 @@ class MonitorTests(unittest.TestCase):
         now=int(alpha.time.time()*1000);row={'configId':'test-box','activityType':'box','status':'upcoming','claimStartTime':now+600000,'claimEndTime':now+900000,'boxConfigInfo':{'baseInfo':{'pointsThreshold':222}}}
         page={'configs':[row,{**row,'configId':'old','status':'ended'}],'pageInfo':{'curPage':1,'total':2}}
         with patch.object(alpha,'official_page',return_value=page):
-            data=alpha.fetch_api();self.assertEqual(len(data['airdrops']),1);x=data['airdrops'][0];self.assertEqual((x['token'],x['points'],alpha.airdrop_key(x)),('Alpha 盲盒',222,'binance:test-box'));self.assertTrue(alpha.parse_scheduled_dt(x))
+            data=alpha.fetch_official_calendar();self.assertEqual(len(data['airdrops']),1);x=data['airdrops'][0];self.assertEqual((x['token'],x['points'],alpha.airdrop_key(x)),('Alpha 盲盒',222,'binance:test-box'));self.assertTrue(alpha.parse_scheduled_dt(x))
+    def test_calendar_preview_is_not_lost_to_empty_official_page(self):
+        from alpha_calendar_sources import collect
+        row={'token':'DEMO','date':'2030-01-01','time':'19:00','points':'','amount':''}; empty=lambda:{'checked_configs':6,'airdrops':[]};preview=lambda:[row]
+        result=collect(empty,lambda _:None,preview);self.assertEqual(result['airdrops'][0]['time'],'19:00');self.assertFalse(result['partial'])
+        both=collect(lambda:{'checked_configs':1,'airdrops':[dict(row,official_id='abc',points=100)]},lambda _:None,preview);self.assertEqual(len(both['airdrops']),1);self.assertEqual(both['airdrops'][0]['points'],100);self.assertEqual(alpha.airdrop_key(result['airdrops'][0]),alpha.airdrop_key(both['airdrops'][0]))
     def test_08_alpha_cap(self):
         sample={'token':'DEMO','date':'2030-01-01','points':200}
         key=alpha.airdrop_key(sample);alpha.save_state({'airdrops':{key:{**sample,'points':100}},'alerts':{key:{'count':3}}})

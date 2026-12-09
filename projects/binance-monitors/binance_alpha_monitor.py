@@ -149,6 +149,11 @@ def official_page(page):
 
 
 def fetch_api() -> dict[str, Any]:
+    from alpha_calendar_sources import collect
+    return collect(fetch_official_calendar, log)
+
+
+def fetch_official_calendar() -> dict[str, Any]:
     now=int(time.time()*1000); result=[]; ids=set(); count=0
     for page in range(1,21):
         d=official_page(page); rows=d['configs']; info=d['pageInfo']
@@ -173,6 +178,7 @@ def fetch_api() -> dict[str, Any]:
 
 def airdrop_key(item: dict[str, Any]) -> str:
     """Stable id, 优先用合约地址；否则用 token+date。"""
+    if item.get('calendar_id'): return 'event:'+item['calendar_id']
     if item.get('official_id'): return 'binance:'+str(item['official_id'])
     addr = (item.get("contract_address") or "").lower()
     if addr:
@@ -873,6 +879,9 @@ def main() -> int:
             log(f"IMMINENT_PUSH_FAIL {key}")
         time.sleep(0.5)
 
+    if data.get('partial'):
+        for k,v in seen.items():
+            if k not in new_seen and (v.get('date') or '')>=today_hkt_date(): new_seen[k]=v
     state["airdrops"] = new_seen
     state['calendar_source'] = data.get('source')
     state['calendar_records_checked'] = data.get('checked_configs')
