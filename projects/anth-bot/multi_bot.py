@@ -6861,6 +6861,10 @@ def dashboard_trade_rows(trades):
     return result
 
 
+def _serialize_state_payload(payload: dict) -> str:
+    return json.dumps(redact_tree(payload), ensure_ascii=False)
+
+
 async def h_state(req):
     auth(req)
     lo = now_ms() - 3 * 3600_000
@@ -6871,7 +6875,8 @@ async def h_state(req):
     else:
         ckey = "NVDA:lt_aster"
     # Downsample chart to <=360 points if needed so browser canvas stays snappy at 10s bucket resolution
-    raw_ser = [[k, v] for k, v in sorted(S.buckets.get(ckey, {}).items()) if k >= lo]
+    bmap = S.buckets.get(ckey) or {}
+    raw_ser = [[k, v] for k, v in sorted(bmap.items()) if k >= lo]
     if len(raw_ser) > 360:
         stride = math.ceil(len(raw_ser) / 360)
         series = raw_ser[::stride]
@@ -6881,39 +6886,42 @@ async def h_state(req):
         series = raw_ser
 
     held_syms = held_sym_set()
-    rows = [SCAN_ROWS.get(s, dict(sym=s, enabled=s in enabled_set(), status="初始化")) for s in SYM_ORDER]
+    rows = [dict(SCAN_ROWS.get(s, dict(sym=s, enabled=s in enabled_set(), status="初始化"))) for s in SYM_ORDER]
     rows.sort(key=lambda r: (
         0 if (r["sym"] in held_syms) else (1 if r.get("enabled") else 2),
         -(r["netDev"] if r.get("netDev") is not None else -9999),
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
-    return web.json_response(redact_tree(dict(
-        engine="equity-multi-v8.9.2-fast-close-leg2",
+    payload = dict(
+        engine="equity-multi-v8.9.3-async-api-state",
         mode=S.mode,
-        cfg=S.cfg,
-        pos=S.pos,
-        positions=S.positions,
+        cfg=dict(S.cfg),
+        pos=dict(S.pos) if isinstance(S.pos, dict) else S.pos,
+        positions=[dict(p) for p in list(S.positions)],
         maxConcurrent=max_concurrent(),
         maxUtilPct=round(max_util_frac() * 100.0, 1),
         dualTrack=float(S.cfg.get("dualTrack", 0.0)) >= 0.5,
-        quoting=S.quoting,
+        quoting=dict(S.quoting) if isinstance(S.quoting, dict) else S.quoting,
         openPositions=open_pos,
-        entryReconciliationPending=bool(S.entryIntent), recoveries=S.recoveries[-200:],
-        trades=dashboard_trade_rows(S.trades),
-        olog=S.olog[-150:],
-        live=LIVE,
+        entryReconciliationPending=bool(S.entryIntent),
+        recoveries=list(S.recoveries[-80:]),
+        trades=dashboard_trade_rows(list(S.trades)),
+        olog=list(S.olog[-150:]),
+        live=dict(LIVE),
         perf=perf_view(),
         alert=S.alert,
-        venuesReady=V.ready,
-        venuesErr=V.err,
+        venuesReady=dict(V.ready),
+        venuesErr=dict(V.err),
         series=series,
         seriesPair=ckey,
         wallets=wallets_view(),
         scan=rows,
         symbols=SYM_ORDER,
         loss=loss_view(),
-        venue=dict(lev=active_leverage(), symbol=f"实盘 v5.0 零费埋伏 ({len(enabled_set())}/{len(SYM_ORDER)} 币 · Aster+Arcus+LT 专跑 · HL禁用 · 最多{max_concurrent()}仓)"),
-    )))
+        venue=dict(lev=active_leverage(), symbol=f"实盘 v8.9 极速异步 ({len(enabled_set())}/{len(SYM_ORDER)} 币 · 六所活跃 · HL禁用 · 最多{max_concurrent()}仓)"),
+    )
+    raw = await asyncio.to_thread(_serialize_state_payload, payload)
+    return web.Response(text=raw, content_type="application/json")
 
 
 async def h_cfg(req):
