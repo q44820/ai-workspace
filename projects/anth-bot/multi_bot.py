@@ -664,6 +664,29 @@ def held_sym_set() -> set:
     return s
 
 
+def held_sym_venues() -> set:
+    """v8.9.5 Disjoint (sym, venue) mutex: allows concurrent positions on the same symbol across completely disjoint venue pairs."""
+    sv = set()
+    for p in S.positions:
+        syms = GOLD_FAMILY if p["sym"] in GOLD_FAMILY else (p["sym"],)
+        for s in syms:
+            if p.get("a"):
+                sv.add((s, p["a"]))
+            if p.get("b"):
+                sv.add((s, p["b"]))
+    for sl in getattr(S, "single_legs", []):
+        syms = GOLD_FAMILY if sl["sym"] in GOLD_FAMILY else (sl["sym"],)
+        for s in syms:
+            if sl.get("vid"):
+                sv.add((s, sl["vid"]))
+    return sv
+
+
+def pair_conflicts_held(sym: str, va: str, vb: str, held_sv: set | None = None) -> bool:
+    sv = held_sym_venues() if held_sv is None else held_sv
+    return (sym, va) in sv or (sym, vb) in sv
+
+
 def enabled_set():
     en = S.cfg.get("enabledSymbols")
     if not isinstance(en, list):
@@ -812,6 +835,15 @@ def any_open_positions():
 def any_open_positions_for_sym(sym: str):
     out = []
     for vid in sym_trade_venues(sym):
+        q = cached_pos(sym, vid)
+        if q != 0:
+            out.append((sym, vid, q))
+    return out
+
+
+def any_open_positions_on_venues(sym: str, va: str, vb: str):
+    out = []
+    for vid in (va, vb):
         q = cached_pos(sym, vid)
         if q != 0:
             out.append((sym, vid, q))
@@ -4545,12 +4577,14 @@ def should_yield_maker_quote(quoting_sym: str, t: int) -> bool:
     min_net = float(S.cfg.get("minProfitBp", 3.5))
     max_ob = float(S.cfg.get("maxOpenBp", 500.0))
     N = plan_notional()
-    held_syms = held_sym_set()
+    held_sv = held_sym_venues()
     for sym in enabled_set():
-        if sym in held_syms or SYM_LOCK[sym]["locked"] or SYM_CLOSE_COOL.get(sym, 0) > t:
+        if SYM_LOCK[sym]["locked"] or SYM_CLOSE_COOL.get(sym, 0) > t:
             continue
         sc = sym_bp_scale(sym)
         for va, vb in sym_pairs(sym):
+            if pair_conflicts_held(sym, va, vb, held_sv):
+                continue
             ev = eval_sym_pair(sym, va, vb, t, N)
             req_ob_p = pair_entry_req_ob(sym, va, vb, ob)
             if (ev and ev["depOk"] and not ev["boundBlocked"] and ev["coolRemMs"] <= 0 and
@@ -5402,7 +5436,7 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     t_start = time.perf_counter()
     is_maker_track = (track == "maker")
     sym, pk, va, vb, dir_ = ev["sym"], ev["pk"], ev["a"], ev["b"], ev["dir"]
-    if len(S.positions) >= max_concurrent() or sym in held_sym_set():
+    if len(S.positions) >= max_concurrent() or pair_conflicts_held(sym, va, vb):
         return
     if is_maker_track and (float(S.cfg.get("dualTrack", 0.0)) < 0.5 or len(S.positions) >= maker_slot_cap()):
         return
@@ -5430,7 +5464,7 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     wal_fresh = (now0 - WAL[wa].get("t", 0) <= 8000) and (now0 - WAL[wb].get("t", 0) <= 8000)
     books_hot = B.fresh(sym, va, now0, FAST_PATH_BOOK_MS) and B.fresh(sym, vb, now0, FAST_PATH_BOOK_MS)
 
-    if lev_ready and wal_fresh and books_hot and not any_open_positions_for_sym(sym):
+    if lev_ready and wal_fresh and books_hot and not any_open_positions_on_venues(sym, va, vb):
         pa0, pb0 = 0.0, 0.0
     else:
         ok_a, ok_b, (pa0, pb0), _ = await asyncio.gather(
@@ -5451,7 +5485,7 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
             mark_pair_backoff(sym, pk, "precheck", why_m2 or "占比已满")
             return
 
-    if abs(pa0) > 1e-4 or abs(pb0) > 1e-4 or any_open_positions_for_sym(sym):
+    if abs(pa0) > 1e-4 or abs(pb0) > 1e-4 or any_open_positions_on_venues(sym, va, vb):
         await auto_flatten_stray_orphans(target_sym=sym)
         return
 
@@ -6445,6 +6479,7 @@ async def tick(t: int):
         wknd_pause = float(S.cfg.get("weekendPause", 1.0)) >= 0.5 and is_us_weekend(t)
 
         held_syms = held_sym_set()
+        held_sv = held_sym_venues()
         lev = active_leverage()
         all_evals = []
         valid_cands = []
@@ -6467,8 +6502,10 @@ async def tick(t: int):
             req_m_ob = m_ob * sc
             req_m_net = m_min_net * sc
             sym_maker_ready = False
-            if dual_on and is_en and (sym not in held_syms) and sc_rem <= 0 and not lk["locked"] and not wknd_pause:
+            if dual_on and is_en and sc_rem <= 0 and not lk["locked"] and not wknd_pause:
                 for ev in sym_evals:
+                    if pair_conflicts_held(sym, ev["a"], ev["b"], held_sv):
+                        continue
                     if (ev["depOk"] and float(ev.get("minDep") or 0.0) >= N * 2.0 and
                             not ev["boundBlocked"] and ev["coolRemMs"] <= 0):
                         ml, _ = choose_maker_leg(sym, ev["a"], ev["b"], t)
@@ -6538,8 +6575,10 @@ async def tick(t: int):
                 depOk=top_s["depOk"] if top_s else False,
                 minDep=round(top_s["minDep"], 0) if top_s else 0,
             )
-            if is_en and (sym not in held_syms) and sc_rem <= 0 and not lk["locked"] and not wknd_pause:
+            if is_en and sc_rem <= 0 and not lk["locked"] and not wknd_pause:
                 for ev in sym_evals:
+                    if pair_conflicts_held(sym, ev["a"], ev["b"], held_sv):
+                        continue
                     req_ob_e = pair_entry_req_ob(sym, ev["a"], ev["b"], ob)
                     if (ev["depOk"] and not ev["boundBlocked"] and ev["coolRemMs"] <= 0 and
                             ev["dev"] >= req_ob_e and ev["netDev"] >= min_net * sc):
@@ -6933,7 +6972,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     payload = dict(
-        engine="equity-multi-v8.9.4-sl-guard-lt-serial",
+        engine="equity-multi-v8.9.5-disjoint-sym-pairs",
         mode=S.mode,
         cfg=dict(S.cfg),
         pos=dict(S.pos) if isinstance(S.pos, dict) else S.pos,
