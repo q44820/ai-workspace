@@ -4978,7 +4978,20 @@ def _finalize_single_leg_recovery(sl, sym, vid, close_buy=None, close_qty=None, 
     asyncio.create_task(verify_recovery_bill_async(rec_match))
 
 
+_SL_GUARD_LOCK = asyncio.Lock()
+
+
 async def manage_single_legs():
+    sls = getattr(S, "single_legs", None)
+    if not sls:
+        return
+    if _SL_GUARD_LOCK.locked():
+        return
+    async with _SL_GUARD_LOCK:
+        await _manage_single_legs_inner()
+
+
+async def _manage_single_legs_inner():
     sls = getattr(S, "single_legs", None)
     if not sls:
         return
@@ -4987,13 +5000,27 @@ async def manage_single_legs():
     for sl in list(sls):
         sym = sl["sym"]
         vid = sl["vid"]
-        if now - float(sl.get("_last_chk", 0.0)) < 1.0:
+        if now - float(sl.get("_last_tick", 0.0)) < 0.20:
             continue
-        sl["_last_chk"] = now
-        try:
-            actual_pos, _ = await V.read_pos_pair(sym, vid, vid)
-        except Exception:
-            continue
+        sl["_last_tick"] = now
+        # Fast WS price check every 200ms; only poll REST position every 1.5s or when exit triggers
+        need_pos_sync = (now - float(sl.get("_last_chk", 0.0)) >= 1.5) or (sl.get("_cached_pos") is None)
+        top = B.top(sym, vid)
+        if (not top or top[0] <= 0 or top[1] <= 0) and need_pos_sync:
+            try:
+                await V.refresh_one_book(sym, vid)
+                top = B.top(sym, vid)
+            except Exception:
+                top = None
+        if need_pos_sync:
+            sl["_last_chk"] = now
+            try:
+                actual_pos, _ = await V.read_pos_pair(sym, vid, vid)
+                sl["_cached_pos"] = float(actual_pos)
+            except Exception:
+                if sl.get("_cached_pos") is None:
+                    continue
+        actual_pos = float(sl.get("_cached_pos") or 0.0)
         if abs(actual_pos) < 1e-4:
             if sl in S.single_legs:
                 S.single_legs.remove(sl)
@@ -5001,17 +5028,12 @@ async def manage_single_legs():
             _finalize_single_leg_recovery(sl, sym, vid)
             S.note("sys", f"{sym} 单腿已归零清理并回写账单")
             continue
+        if not top or top[0] <= 0 or top[1] <= 0:
+            continue
         actual_long = (actual_pos > 0)
         close_qty = round(abs(actual_pos), 4) if abs(actual_pos) >= 1e-4 else round(abs(actual_pos), 6)
         if close_qty <= 0:
             close_qty = round(abs(actual_pos), 6)
-        try:
-            await V.refresh_one_book(sym, vid)
-            top = B.top(sym, vid)
-        except Exception:
-            top = None
-        if not top or top[0] <= 0 or top[1] <= 0:
-            continue
         bid, ask = float(top[0]), float(top[1])
         entry_px = float(sl.get("entry_px") or 0.0)
         if entry_px <= 0:
@@ -5045,7 +5067,7 @@ async def manage_single_legs():
         to_hit = (not armed) and (age >= max_sec)
         if not (trail_hit or sl_hit or to_hit):
             continue
-        if now - float(sl.get("_last_try", 0.0)) < 2.5:
+        if now - float(sl.get("_last_try", 0.0)) < 2.0:
             continue
         sl["_last_try"] = now
         retries = int(sl.get("retries", 0))
@@ -5071,6 +5093,8 @@ async def manage_single_legs():
                 feePct=entry_order_fee(sym, vid, False),
             )
             pa_after, _ = await V.read_pos_pair(sym, vid, vid)
+            sl["_cached_pos"] = float(pa_after)
+            sl["_last_chk"] = time.time()
             if abs(pa_after) < 1e-4:
                 if sl in S.single_legs:
                     S.single_legs.remove(sl)
@@ -5088,6 +5112,20 @@ async def manage_single_legs():
             changed = True
     if changed:
         S.save()
+
+
+async def single_leg_guard_loop():
+    """v8.9.4 Independent 200ms single-leg SL/TP guard (never starved by slow venue opens in engine())."""
+    while True:
+        try:
+            if getattr(S, "single_legs", None):
+                await manage_single_legs()
+                await asyncio.sleep(0.20)
+            else:
+                await asyncio.sleep(0.35)
+        except Exception as err:
+            log.warning("single_leg_guard_loop warning: %s", err)
+            await asyncio.sleep(0.50)
 
 
 async def recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, reason):
@@ -5454,6 +5492,8 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
             first_vid, leg1_why = "xyz", "v7.5 HL-xyz先手(避800ms减速带单腿)"
         elif "ondo" in (va, vb):
             first_vid, leg1_why = "ondo", "v8.9 Ondo先手(避尾部1-2s抖动单腿)"
+        elif "lt" in (va, vb):
+            first_vid, leg1_why = "lt", "v8.9.4 Lighter先手(避500-1000ms慢腿单腿)"
         ev2_net = float(ev2["netDev"])
 
     ref_a = float(ev2["vwapA"])
@@ -5537,7 +5577,7 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     q_cap = min(q_dec, 4)
     dust_tol = max(10 ** (-min(q_dec, 3)), 0.002)
 
-    if (not is_maker_track) and ("xyz" not in (leg1, leg2)) and ("ondo" not in (leg1, leg2)):
+    if (not is_maker_track) and ("xyz" not in (leg1, leg2)) and ("ondo" not in (leg1, leg2)) and ("lt" not in (leg1, leg2)):
         # v7.4 Ultra-Fast Parallel Dual-Leg IOC (for non-HL-xyz fast venues: Arcus/Aster/Lighter/EdgeX)
         second = entry_order_intent(intent, "opening", leg2, qty, buy2, "IOC", persist=False)
         second["feePct"] = entry_order_fee(sym, leg2, False)
@@ -6385,7 +6425,7 @@ async def tick(t: int):
         if intent and t >= intent.get("nextRetryAt", 0):
             await resolve_entry_intent()
             t = now_ms()
-        await manage_single_legs()
+        # manage_single_legs() runs in independent single_leg_guard_loop() (200ms, never starved by slow opens)
         # v5.2 Periodic Orphan Watchdog (every 5s): neutralizes any freak stray single-leg fill within seconds!
         if S.mode == "live" and V.ready and (t - LAST_ORPHAN_CHK >= 5000):
             LAST_ORPHAN_CHK = t
@@ -6893,7 +6933,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     payload = dict(
-        engine="equity-multi-v8.9.3-async-api-state",
+        engine="equity-multi-v8.9.4-sl-guard-lt-serial",
         mode=S.mode,
         cfg=dict(S.cfg),
         pos=dict(S.pos) if isinstance(S.pos, dict) else S.pos,
@@ -7099,6 +7139,7 @@ async def main():
         keep_connections_warm(),
         poll_balances(),
         buckets_save_loop(),
+        single_leg_guard_loop(),
         engine(),
     )
 
