@@ -975,6 +975,7 @@ class MultiClients:
         self._aster_last_s = 0
         self._aster_nonce_i = 0
         self._lev_cache = {}
+        self._lev_actual = {}
 
     def session(self) -> aiohttp.ClientSession:
         if self.http is None or self.http.closed:
@@ -1328,6 +1329,9 @@ class MultiClients:
             self.err = str(e)
             S.note("err", f"客户端初始化失败: {e}")
 
+    def actual_leverage(self, sym: str, vid: str) -> int:
+        return int(self._lev_actual.get((sym, vid), active_leverage()))
+
     async def ensure_leverage(self, sym: str, vid: str, quiet: bool = False) -> bool:
         if vid == "arcus" or DRY_RUN:
             return True
@@ -1349,6 +1353,7 @@ class MultiClients:
                     last_r = r
                     if isinstance(r, dict) and r.get("status") == "ok":
                         self._lev_cache[key] = lev
+                        self._lev_actual[key] = int(lv_try)
                         if not quiet:
                             S.note("sys", f"HL {coin} 杠杆已设 {lv_try}x 逐仓" + (f" (原目标{lev}x降档)" if lv_try < lev else ""))
                         return True
@@ -1363,6 +1368,7 @@ class MultiClients:
                     last_err = err
                     if not err and (resp is None or getattr(resp, "code", 200) == 200):
                         self._lev_cache[key] = lev
+                        self._lev_actual[key] = int(lv_try)
                         if not quiet:
                             S.note("sys", f"Lighter {sym}(#{mid}) 杠杆已设 {lv_try}x 全仓" + (f" (原目标{lev}x降档)" if lv_try < lev else ""))
                         return True
@@ -1377,6 +1383,7 @@ class MultiClients:
                     last_st, last_resp = st_c, resp
                     if st_c == 200:
                         self._lev_cache[key] = lev
+                        self._lev_actual[key] = int(lv_try)
                         if not quiet:
                             S.note("sys", f"Aster {asym} 杠杆已设 {lv_try}x" + (f" (原目标{lev}x降档)" if lv_try < lev else ""))
                         return True
@@ -1394,6 +1401,7 @@ class MultiClients:
                     last_st, last_resp = st_c, resp
                     if st_c == 200 and isinstance(resp, dict) and resp.get("success"):
                         self._lev_cache[key] = lev
+                        self._lev_actual[key] = int(lv_try)
                         if not quiet:
                             S.note("sys", f"Ondo {sp['market']} 杠杆已设 {lv_try}x" + (f" (原目标{lev}x降档)" if lv_try < lev else ""))
                         return True
@@ -5640,6 +5648,7 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         sym=sym, pk=ev2["pk"], bkey=ev2["bkey"], pairLabel=ev2["pairLabel"],
         a=va, b=vb, dir=dir_, t=opened_at,
         qty=q_filled, qDec=q_cap, N=round(q_filled * mid_px, 2),
+        lev=active_leverage(), levA=V.actual_leverage(sym, va), levB=V.actual_leverage(sym, vb),
         buyLimit=float(first_limit if buy1 else hedge_limit),
         sellLimit=float(hedge_limit if buy1 else first_limit),
         pxA=px_a, pxB=px_b, inS=in_spr, sigS=ev2["spr"], inSlipBp=round(in_slip, 2),
@@ -5964,7 +5973,7 @@ async def finish_close(p, journal):
             pass
     record = dict(id=p["id"], t=now_ms(), sym=sym, pk=p["pk"], pair=f"{sym} {p['pairLabel']}",
                   dir=("买" + va + "/卖" + vb if p["dir"] == "L" else "卖" + va + "/买" + vb),
-                  qty=qty, N=notional, vol=round(notional * 4, 2), hold=now_ms() - p["t"],
+                  qty=qty, N=notional, lev=p.get("lev"), levA=p.get("levA"), levB=p.get("levB"), vol=round(notional * 4, 2), hold=now_ms() - p["t"],
                   sigS=p.get("sigS", p["inS"]), inS=p["inS"], openMs=p.get("openMs"),
                   uBal=balance,
                   reason=journal["reason"], entryVia=p.get("entryVia") or "IOC", live=True,
@@ -6757,7 +6766,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v8.6.2-lev-fallback",
+        engine="equity-multi-v8.7-bill-size-lev",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
