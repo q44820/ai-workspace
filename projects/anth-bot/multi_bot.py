@@ -162,7 +162,7 @@ LT_ID_TO_BASE = {s["lt_id"]: s["sym"] for s in SYMBOLS if s.get("lt_id") is not 
 ASTER_SYM_TO_BASE = {s["aster"]: s["sym"] for s in SYMBOLS if s.get("aster")}
 
 ALL_VENUES = ("arcus", "xyz", "io", "lt", "aster", "edgex", "bp", "ondo")
-ACTIVE_TRADE_VENUES = ("arcus", "lt", "aster", "edgex", "bp", "ondo")
+ACTIVE_TRADE_VENUES = ("arcus", "lt", "aster", "edgex", "bp")
 WALLETS = ("arcus", "hl", "lt", "aster", "edgex", "bp", "ondo")
 ACTIVE_WALLETS = ("arcus", "hl", "lt", "aster", "edgex", "bp", "ondo")
 ETF_HALF_SYMS = frozenset(("QQQ", "SPY"))
@@ -6766,7 +6766,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
     return web.json_response(redact_tree(dict(
-        engine="equity-multi-v8.7-bill-size-lev",
+        engine="equity-multi-v8.8-no-ondo-trade",
         mode=S.mode,
         cfg=S.cfg,
         pos=S.pos,
