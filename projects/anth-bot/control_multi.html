@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>美股多标的跨所套利 v4 · 并发多仓 × 占比风控</title>
+<title>Anth Live · 交易总览</title>
 <style>
 :root{
   --bg:#0b0f17;--card:#121824;--card2:#0e1420;--bd:#232c3d;--tx:#e6edf3;--mut:#8b949e;
@@ -106,13 +106,60 @@ tr.row-off{opacity:.48}
 .s{font-size:12px;color:var(--mut)}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 input[type=checkbox]{width:15px;height:15px;accent-color:#1f6feb;cursor:pointer}
+body{--bg:#090f18;--card:#101a28;--card2:#0c1522;--bd:#253447;--tx:#e4eef8;--mut:#9aafc5;--g:#3dd9ad;--r:#ff7984;--b:#76b6ff;--y:#ffc671;font-variant-numeric:tabular-nums}
+.wrap{max-width:1680px;padding:18px clamp(12px,2vw,32px) 50px}
+.card,.topbar,.stats13,.wcard,.pack13{border-radius:13px;border:1px solid var(--bd);background:var(--card);min-width:0}
+.topbar{padding:16px 18px}.brand h1{letter-spacing:.4px}.brand h1:before{content:"";display:inline-block;width:22px;height:20px;vertical-align:-3px;background:var(--g);clip-path:polygon(0 100%,40% 0,59% 0,20% 100%,40% 100%,69% 26%,100% 100%,78% 100%,69% 75%,59% 100%);margin-right:10px}
+.stats13{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));margin-top:14px;overflow:hidden}
+.stats13>div{padding:18px 20px;border-right:1px solid var(--bd);min-width:0}
+.stats13 span,.stats13 small,#hover13,.s{color:var(--mut)}.stats13 span{font-size:13px}.stats13 small{display:block;font-size:12px}
+.stats13 strong{display:block;font:650 clamp(22px,2vw,32px)/1.5 system-ui;letter-spacing:-.6px;margin:3px 0}
+.duo13{display:grid;grid-template-columns:minmax(0,2fr) minmax(345px,1fr);gap:14px;margin-top:14px}
+.duo13 .card{padding:17px 20px}.card h2{font-size:15px;flex-wrap:wrap;gap:8px}
+#range13{margin-left:auto;background:#09121e;border-radius:8px;padding:3px;gap:1px}
+#range13 button{background:none;color:var(--mut);border:0;font-size:12px;padding:5px 10px}
+#range13 .sel{background:#203953;color:#bcdcff}
+#plot13{height:180px;position:relative;margin:8px 0;touch-action:pan-y}#plot13 svg{width:100%;height:100%;display:block;overflow:visible}#hover13{min-height:20px}
+.pair13{display:flex;justify-content:space-between;gap:12px;padding:10px 0;color:var(--mut)}.pair13 b{color:var(--tx)}
+#warn13{background:#172638;color:#bfddfc;border-radius:8px;padding:10px 12px;font-size:13px;line-height:1.65}
+#warn13.warn{color:#ffd08a;background:#33281d;border:1px solid #644725}
+#pos13>div{display:flex;gap:20px;align-items:center;padding:13px 18px;margin-top:10px;border:1px solid var(--bd);background:var(--card);border-radius:10px;flex-wrap:wrap}
+#pos13 strong{font-size:20px;margin-left:auto}.pack13{margin-top:12px;padding:14px 18px}.pack13 summary{font-size:14px}
+#ledger13{margin:14px 0;padding:16px}.tw{max-width:100%;overflow:auto}
+#ledger13 .tw{max-height:680px}#ledger13 table{min-width:1180px;width:100%;font-size:13px;border-collapse:separate;border-spacing:0}
+#ledger13 th,#ledger13 td{text-align:right;padding:10px 9px;white-space:nowrap;line-height:1.7}
+#ledger13 th{background:#142235;position:sticky;top:0;z-index:2;color:#afc2d8}
+#ledger13 :is(th,td):is(:nth-child(-n+3),:last-child){text-align:left}
+#ledger13 td:last-child{white-space:normal;min-width:180px;max-width:270px;overflow-wrap:anywhere}
+#ledger13 tr:hover td{background:#162337}
+#ledger13 small{display:block;color:var(--mut);font-size:11.5px}
+#ledger13 details{margin:0;padding:0;border:0;white-space:normal;font-size:12px}
+#ledger13 summary{font-size:12px;color:var(--b);cursor:pointer}#ledger13 .need13{color:var(--y)}
+#ledger13 .tag{font-size:11px}.pos{color:var(--g)}.neg{color:var(--r)}.yel{color:var(--y)}
+#execBadge{font-size:13px}.audit13{margin:12px 0;padding:10px 15px;border:1px solid var(--bd);border-radius:10px;background:#101a28}
+#execList{font:12px/1.8 ui-monospace,monospace}
+#aux13{display:flex;gap:16px;flex-wrap:wrap;align-items:center;padding:12px 4px;font-size:13px}
+#aux13 a{color:var(--b);text-decoration:none}#aux13 #syncTime{margin-left:auto}
+@media(max-width:1100px){.stats13{grid-template-columns:repeat(3,1fr)}.stats13>div{padding:12px}.duo13{grid-template-columns:minmax(0,1fr) 330px}}
+@media(max-width:820px){.duo13,.mid{grid-template-columns:minmax(0,1fr)}.stats13{grid-template-columns:repeat(2,1fr)}.stats13>div:last-child{grid-column:span 2}.duo13 .card{padding:13px}.topbar .actions{flex-wrap:wrap}.stats13 strong{font-size:22px}#range13{margin-left:0}.wrap{overflow-x:clip}#pos13>div{gap:10px}.mid>.card{min-width:0}}
+
+#params13{margin:12px 0;scroll-margin-top:14px}
+#params13:target{border-color:#548fc6}
+#aux13 a[href="#params13"]{background:#1b3654;color:#b8dbff;border:1px solid #375b81;padding:5px 11px;border-radius:7px;font-weight:600}
+#primaryFields{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px}
+#primaryFields .field{min-width:0}
+#primaryFields .field:nth-child(11){grid-column:span 2}
+#primaryFields input{width:100%;min-width:0;font-size:16px}
+#primaryFields .field:nth-child(-n+5) input{background:#102338;border-color:#35587d}
+#params13 .param-foot{flex-wrap:wrap}
+@media(max-width:1060px){#primaryFields{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:660px){#primaryFields{grid-template-columns:repeat(2,minmax(0,1fr))}#params13 .row{flex-wrap:wrap}}
 </style>
 </head>
-<body>
-<div class="wrap">
+<body><div class="wrap"><aside id="risk16" role="alert" hidden style="white-space:pre-wrap;overflow-wrap:anywhere;background:#26191e;border:1px solid #944739;border-radius:10px;padding:14px 18px;margin:10px 0;line-height:1.75;color:#ffbd8b;font-variant-numeric:tabular-nums"></aside>
   <div class="topbar">
     <div class="brand">
-      <h1>美股+黄金跨所实盘套利 v8.9（六所极速版）</h1>
+<h1>Anth Live · 交易总览</h1>
       <span class="pill" id="statusPill"><i class="dot off" id="statusDot"></i><span id="statusTxt">连接中…</span></span>
       <span class="pill purp" id="dualPill" style="display:none">双轨制 ON</span>
       <span class="s" id="healthTxt">—</span>
@@ -124,82 +171,60 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#1f6feb;cursor:pointer}
     </div>
   </div>
   <div id="alertBar" class="alert"></div>
-
-  <div class="hero">
-    <div class="card">
-      <h2><span>全市场实时扫描总览（多仓并发 · 单所占比风控）</span><span class="s" id="syncTime">—</span></h2>
-      <div class="kpis">
-        <div class="kpi">
-          <div class="k"><span id="bestPairLbl">当前最优机会</span><span id="sigBadge" class="blu">—</span></div>
-          <div class="v" id="spr">—</div>
-          <div class="sub" id="dev">—</div>
-          <div class="bar"><i id="trigFill" style="width:0;background:var(--b)"></i></div>
+<nav id="aux13"><a href="#overview">账户总览</a><a href="#params13">交易参数 · 开单 BP</a><a href="#pos13">实时持仓</a><a href="#ledger13">结算账单</a><a href="#market13">行情扫描</a><span id="syncTime" class="s">连接中</span></nav><section id="overview">
+<div class="stats13">
+<div><span>当前总权益 · U</span><strong id="eq13">—</strong><small id="eqnote13"></small></div>
+<div><span>初始金额 · 风控基准 U</span><strong id="start13">—</strong><small id="since13"></small></div>
+<div><span>累计结算盈亏 · U</span><strong id="pnl13">—</strong><small id="split13"></small></div>
+<div><span>持仓浮盈亏 · U</span><strong id="float13">—</strong><small id="held13"></small></div>
+<div><span>账户全平线 · 权益 U</span><strong class="yel" id="floor13">—</strong><small id="limit13"></small></div>
+</div>
+<div class="duo13">
+<section class="card curve13"><h2>累计结算盈亏 <span class="s">U · 按结算时间</span><span class="row" id="range13"><button data-r="1">24 小时</button><button data-r="7">7 天</button><button data-r="0" class="sel">全部</button></span></h2>
+<div id="plot13"></div><div id="hover13" class="s"></div></section>
+<section class="card risk13"><h2>账户风控 <span id="flag13" class="s"></span></h2>
+<div id="warn13"></div><div class="pair13">亏损上限 <b id="cap13">—</b></div><div class="pair13">当前权益距全平线 <b id="dist13">—</b></div>
+<div class="s">首次有效账户快照确认触线后，立即锁定开仓、撤单并只减仓全平。交易所成交可能延迟，实际亏损可能超过限额。</div>
+<details><summary>调整风控参数</summary>        <div class="row" style="margin-top:10px;padding-top:8px;border-top:1px solid #1c2433">
+          <label class="s">亏损上限 U <input id="lossLimit" type="number" min="0" step="0.5" style="width:86px;background:#090d14;color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:4px 6px"></label>
+          <button id="lossSave" class="btn-sm" type="button">保存止损线</button>
+          <button id="lossReset" class="btn-sm" type="button">重置基线</button>
+          <span id="lossMsg" class="s"></span>
         </div>
-        <div class="kpi">
-          <div class="k"><span>已对账净盈亏</span><span id="wrTxt">—</span></div>
-          <div class="v" id="netPnl">—</div>
-          <div class="sub" id="tradeMeta">—</div>
-          <div class="sub" id="balanceSample">—</div>
-        </div>
-        <div class="kpi">
-          <div class="k"><span>五所合并总权益 & 止损线</span><span id="lossBadge">—</span></div>
-          <div class="v" id="totEq">—</div>
-          <div class="sub" id="lossSub">—</div>
-          <div class="bar"><i id="lossFill" style="width:0;background:var(--g)"></i></div>
-        </div>
-        <div class="kpi">
-          <div class="k"><span>当前并发持仓状态（同币互斥）</span><span id="posTag">—</span></div>
-          <div class="v" id="posHead">—</div>
-          <div class="sub" id="posDetail">—</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2><span>核心开仓、并发持仓与单所占比风控</span><span class="s">按百分比自动缩放 · 超限拦截</span></h2>
-      <div class="pgrid">
-        <div class="field">
-          <label for="q_openBp">主轨吃单阈值 (bp)</label>
+</details></section>
+</div>
+<div id="pos13"></div></section>
+  <section id="params13" class="card"><h2>交易参数 · 开仓价差 <span class="s">修改后点击「保存参数并生效」</span></h2><div class="pgrid" id="primaryFields"><div class="field">
+          <label for="q_openBp">主轨开单价差 (bp)</label>
           <input id="q_openBp" type="number" step="0.5" min="1" placeholder="25">
-        </div>
-        <div class="field">
-          <label for="q_maxOpenBp">高价差风控上限 (bp)</label>
+        </div><div class="field">
+          <label for="q_makerOpenBp" style="color:#d2a8ff">双轨挂单价差 (bp)</label>
+          <input id="q_makerOpenBp" type="number" step="0.5" min="2" placeholder="4.5" style="border-color:#5b3b96">
+        </div><div class="field">
+          <label for="q_makerMinNetBp" style="color:#d2a8ff">挂单最低净利 (bp)</label>
+          <input id="q_makerMinNetBp" type="number" step="0.5" min="1" placeholder="3.5" style="border-color:#5b3b96">
+        </div><div class="field">
+          <label for="q_maxOpenBp">开仓价差上限 (bp)</label>
           <input id="q_maxOpenBp" type="number" step="10" min="50" placeholder="300">
-        </div>
-        <div class="field">
+        </div><div class="field">
+          <label for="q_makerWaitSec" style="color:#d2a8ff">挂单等待 (秒)</label>
+          <input id="q_makerWaitSec" type="number" step="0.5" min="0.8" max="10" placeholder="5.5" style="border-color:#5b3b96">
+        </div><div class="field">
           <label for="q_margin">单边保证金 (U)</label>
           <input id="q_margin" type="number" step="1" min="5" placeholder="30">
-        </div>
-        <div class="field">
+        </div><div class="field">
           <label for="q_lev">合约杠杆 (倍)</label>
           <input id="q_lev" type="number" step="1" min="1" max="10" placeholder="3">
-        </div>
-        <div class="field">
-          <label for="q_maxConcurrent">最大并发持仓 (仓)</label>
-          <input id="q_maxConcurrent" type="number" step="1" min="1" max="8" placeholder="3">
-        </div>
-        <div class="field">
-          <label for="q_maxUtilPct">单所最大占比 (%)</label>
-          <input id="q_maxUtilPct" type="number" step="5" min="15" max="85" placeholder="65">
-        </div>
-        <div class="field">
-          <label for="q_makerOpenBp" style="color:#d2a8ff">0%埋伏阈值 (bp)</label>
-          <input id="q_makerOpenBp" type="number" step="0.5" min="2" placeholder="4.5" style="border-color:#5b3b96">
-        </div>
-        <div class="field">
-          <label for="q_makerMinNetBp" style="color:#d2a8ff">埋伏最低净利 (bp)</label>
-          <input id="q_makerMinNetBp" type="number" step="0.5" min="1" placeholder="3.5" style="border-color:#5b3b96">
-        </div>
-        <div class="field">
-          <label for="q_makerWaitSec" style="color:#d2a8ff">埋伏等待 (秒)</label>
-          <input id="q_makerWaitSec" type="number" step="0.5" min="0.8" max="10" placeholder="5.5" style="border-color:#5b3b96">
-        </div>
-        <div class="field">
+        </div><div class="field">
           <label for="q_entrySlices" style="color:#38bdf8">冰山开仓分批 (批)</label>
           <input id="q_entrySlices" type="number" step="1" min="1" max="5" placeholder="3" style="border-color:#0284c7">
-        </div>
-      </div>
-      <div class="calc-box">
+        </div><div class="field">
+          <label for="q_maxConcurrent">最大并发持仓 (仓)</label>
+          <input id="q_maxConcurrent" type="number" step="1" min="1" max="8" placeholder="3">
+        </div><div class="field">
+          <label for="q_maxUtilPct">单所最大占比 (%)</label>
+          <input id="q_maxUtilPct" type="number" step="5" min="15" max="85" placeholder="65">
+        </div></div><div class="calc-box">
         <div>
           <div class="s">计算单边仓位（每腿）</div>
           <div class="calc-main" id="q_notional">—</div>
@@ -219,19 +244,9 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#1f6feb;cursor:pointer}
       <details>
         <summary>三段动态出场、高级风控与费率参数</summary>
         <div class="adv-grid" id="advCfg"></div>
-        <div class="row" style="margin-top:10px;padding-top:8px;border-top:1px solid #1c2433">
-          <label class="s">五所活跃亏损上限 U <input id="lossLimit" type="number" min="0" step="0.5" style="width:86px;background:#090d14;color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:4px 6px"></label>
-          <button id="lossSave" class="btn-sm" type="button">保存止损线</button>
-          <button id="lossReset" class="btn-sm" type="button">重置基线</button>
-          <span id="lossMsg" class="s"></span>
-        </div>
       </details>
-    </div>
-  </div>
-
-  <div class="wallets" id="walletCards"></div>
-
-  <div class="card" id="activePosCard" style="margin-top:12px;display:none">
+    </section>
+<div class="card" id="activePosCard" style="margin-top:12px;display:none">
     <h2><span>当前在途持仓明细（真实价格 · 两腿盈亏 · 止盈进度一目了然）</span><span class="s" id="activePosMeta">—</span></h2>
     <div class="tw">
       <table>
@@ -241,18 +256,67 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#1f6feb;cursor:pointer}
         <tbody id="activePosRows"></tbody>
       </table>
     </div>
-    <div class="s" style="margin-top:6px">小提示：1 bp = 万分之一（0.01%），192U 仓位下 1 bp ≈ 0.019 U；只要「当前合计净盈亏」为正绿字且达到右侧止盈目标，机器人就会自动双腿平仓落袋。</div>
+<div class="s">1 bp = 0.01% · 实时盈亏为按当前行情估算的净值，实际结算以成交记录为准。</div>
   </div>
-
-  <div class="card" style="margin-top:12px;padding:12px 16px">
-    <h2 style="margin-bottom:9px">
-      <span>全链路执行耗时 & 滑点分位数监控（P50 / P90 / P95）</span>
-      <span class="s" id="perfVenues">等待首笔实盘采样…</span>
+<details class="audit13"><summary id="execBadge" role="status" style="cursor:pointer">正在核对委托与仓位</summary><pre id="execList" style="white-space:pre-wrap;max-height:35vh;overflow:auto"></pre></details><script>let lastAudit=0;
+function showAudit(a){
+ const bar=document.getElementById('execBadge'), list=document.getElementById('execList');
+ if(!a||a.error||!Array.isArray(a.rows)){bar.textContent='交易核对数据不可用，以下可能为旧记录';bar.style.color='#ffbd55';return}
+ const stamp=t=>t?new Date(t).toLocaleString('zh-CN',{timeZone:'Asia/Hong_Kong',hour12:false}):'';
+ const flag=r=>!['持仓','历史成交','恢复记录','异常日志','委托日志','成交日志'].includes(r.kind)||r.entryAuditRequired||r.reconcileRequired||r.emergencyHedge||r.accountingStatus==='pending'||(r.kind==='恢复记录'&&r.phase!=='closed');
+ const urgent=a.rows.filter(flag).sort((x,y)=>Number(x.kind==='历史成交')-Number(y.kind==='历史成交'));
+ const label=r=>[r.kind,r.sym,r.pk||r.vid,r.qty??(r.kind.endsWith('日志')?'':'数量待核'),r.phase,r.pendingCheck,r.emergencyHedge?'应急对冲':'',r.u!=null?'盈亏 '+r.u:'',stamp(r.t)].filter(v=>v!==undefined&&v!=='').join(' · ');
+ const badge=urgent.length||a.alert;
+ bar.textContent=(badge?'⚠ '+(a.alert?'系统告警 ':'')+urgent.length+' 条待关注  '+(urgent.length?(urgent[0].kind==="历史成交"?urgent[0].sym+" 历史结算待核 · 查看账单说明":label(urgent[0])):''):'交易核对 · '+a.rows.length+' 条')+'  香港时间 '+stamp(a.ts);
+ bar.style.color=badge?'#ffc56b':'#91e1ce';
+ // Keep detailed audit expansion under user control.
+ list.dataset.active=badge?'1':'';
+ const text=[...urgent,...a.rows.filter(r=>!flag(r))].map(r=>[label(r),...r.legs.map(o=>'  '+({opening:'开仓',closing:'减仓',orders:'平仓',closeOrders:'平仓'}[o.slot]||'委托')+' '+o.venue+' '+(o.buy===true?'买':o.buy===false?'卖':'方向待核')+' 委托 '+(o.requested??'?')+' / 成交 '+(o.filled??'待核')+' / 均价 '+(o.price??'待核')+' / '+(o.terminal?'已终结':'终态待核')+(o.identified?'':' / 缺订单标识'))].join('\n')).join('\n');
+ if(list.textContent!==text)list.textContent=text;
+ lastAudit=Date.now();
+}
+setInterval(()=>{if(Date.now()-lastAudit>20000)showAudit(null)},5000);
+</script>
+<section class="card" id="ledger13">    <h2>
+      <span>实盘结算账单 <span class="s" id="trackSplitStat" style="font-weight:400;margin-left:6px"></span></span>
+      <span class="row">
+        <button class="btn-tab active" id="fltAll" type="button">全部</button>
+        <button class="btn-tab" id="fltMaker" type="button">双轨挂单</button>
+        <button class="btn-tab" id="fltTaker" type="button">主轨吃单</button>
+        <button class="btn-tab" id="fltRecovery" type="button">单腿回补</button>
+      </span>
     </h2>
-    <div class="perf-grid" id="perfGrid"></div>
-  </div>
-
-  <div class="mid">
+<div class="s" style="margin-bottom:10px">每腿分别显示成交均价和成交额，单位 U。平仓额为数量 × 平仓均价，净盈亏单列。点击末列可查原因。</div>
+<div class="tw"><table><thead><tr><th>标的 / 结算时间</th><th>方向 / 平台</th><th>开仓价 → 平仓价</th><th>开仓额 U</th><th>平仓结算额 U</th><th>手续费 / 资金费</th><th>净盈亏 U</th><th>净收益 bp</th><th>核账说明 · 展开</th></tr></thead>        <tbody id="tb"><tr><td colspan="10" class="s">暂无实盘成交</td></tr></tbody>
+      </table>
+    </div>
+</section><div id="market13">  <div class="wallets" id="walletCards"></div>
+<details class="pack13"><summary>交易统计与持仓概要</summary>      <div class="kpis">
+        <div class="kpi">
+          <div class="k"><span id="bestPairLbl">当前最优机会</span><span id="sigBadge" class="blu">—</span></div>
+          <div class="v" id="spr">—</div>
+          <div class="sub" id="dev">—</div>
+          <div class="bar"><i id="trigFill" style="width:0;background:var(--b)"></i></div>
+        </div>
+        <div class="kpi">
+          <div class="k"><span>已对账净盈亏</span><span id="wrTxt">—</span></div>
+          <div class="v" id="netPnl">—</div>
+          <div class="sub" id="tradeMeta">—</div>
+          <div class="sub" id="balanceSample">—</div>
+        </div>
+        <div class="kpi">
+          <div class="k"><span>合并总权益 & 止损线</span><span id="lossBadge">—</span></div>
+          <div class="v" id="totEq">—</div>
+          <div class="sub" id="lossSub">—</div>
+          <div class="bar"><i id="lossFill" style="width:0;background:var(--g)"></i></div>
+        </div>
+        <div class="kpi">
+          <div class="k"><span>当前并发持仓状态（同币互斥）</span><span id="posTag">—</span></div>
+          <div class="v" id="posHead">—</div>
+          <div class="sub" id="posDetail">—</div>
+        </div>
+      </div>
+</details>  <div class="mid">
     <div class="card">
       <h2>
         <span>多标的实时扫描（Arcus、Lighter、Aster）</span>
@@ -278,27 +342,14 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#1f6feb;cursor:pointer}
       <div class="s" style="margin-top:8px">说明：10秒粒度采样，曲线自动跟随当前持仓币种或全市场最优机会币种；持仓超 30m 自动切换实时 2h 动态中位数防基差漂移锁仓。</div>
     </div>
   </div>
-
-  <div class="card" style="margin-top:12px">
-    <h2>
-      <span>实盘结算账单 <span class="s" id="trackSplitStat" style="font-weight:400;margin-left:6px"></span></span>
-      <span class="row">
-        <button class="btn-tab active" id="fltAll" type="button">全部</button>
-        <button class="btn-tab" id="fltMaker" type="button">双轨挂单</button>
-        <button class="btn-tab" id="fltTaker" type="button">主轨吃单</button>
-        <button class="btn-tab" id="fltRecovery" type="button">单腿回补</button>
-      </span>
+  <div class="card" style="margin-top:12px;padding:12px 16px">
+    <h2 style="margin-bottom:9px">
+      <span>全链路执行耗时 & 滑点分位数监控（P50 / P90 / P95）</span>
+      <span class="s" id="perfVenues">等待首笔实盘采样…</span>
     </h2>
-    <div class="tw">
-      <table>
-        <thead><tr>
-          <th># / 时间</th><th>类型</th><th>标的 / 方向</th><th>金额 / 杠杆</th><th>持仓</th><th>收益 bp</th><th title="已扣手续费并计入已结资金费的真实净盈亏">实盘净盈亏 U</th><th>手续费 U</th><th>资金费 U</th><th>说明</th>
-        </tr></thead>
-        <tbody id="tb"><tr><td colspan="10" class="s">暂无实盘成交</td></tr></tbody>
-      </table>
-    </div>
+    <div class="perf-grid" id="perfGrid"></div>
   </div>
-  <div style="margin-top:12px">
+</div>  <div style="margin-top:12px">
     <div class="card" style="padding:10px 16px">
       <details style="margin:0;border:0;padding:0">
         <summary>运行日志 & 控制令牌设置（点击展开）</summary>
@@ -357,6 +408,11 @@ async function api(path, body){
 function buildAdv(){
   if (advInit) return; advInit = true;
   $("advCfg").innerHTML = ADV_META.map(([k,lb])=>`<div class="field"><label for="a_${k}">${lb}</label><input id="a_${k}" type="number" step="any"></div>`).join("");
+  const fields=$("primaryFields"), min=$("a_minProfitBp").closest(".field");
+  min.querySelector("label").textContent="主轨最低净利 (bp)";
+  fields.insertBefore(min,fields.children[2]);
+  $("save").disabled=true;
+
 }
 
 function updPreview(){
@@ -450,6 +506,7 @@ function summarizePnl(trades, field) {
 function summarizeExchangeLedger(trades) {
   let nanos = 0, count = 0, wins = 0, losses = 0;
   for (const row of trades) {
+    if (["partial","close_verified"].includes(row.billSource) || row.auditPending) continue;
     const amount = row.pnlVerifiedNano;
     if (!Number.isSafeInteger(amount)) continue;
     nanos += amount; count++;
@@ -478,16 +535,27 @@ function billRows(trades, recoveries, pending, filter) {
   });
   if (filter === "all" || filter === "recovery") {
     const history = [...recoveries];
-    if (pending && !history.some(r => r.id === pending.id)) history.push(pending);
+    if(pending){
+      const idx=history.findIndex(r=>r.id&&r.id===pending.id&&r.t===pending.t&&r.sym===pending.sym&&r.pk===pending.pk);
+      if(idx<0)history.push(pending);
+      else if(!history[idx].flatVerified && pending.detail15?.legs?.length)history[idx]=pending;
+    }
     for (const r of history)
       list.push({r, time:r.resolvedAt || r.t, recovery:true});
   }
-  return list.sort((a,b) => b.time-a.time).slice(0,50);
+  return list.sort((a,b) => Number(!!b.r.auditPending)-Number(!!a.r.auditPending)||b.time-a.time);
 }
 function billSourceTag(row) {
   const src = row.billSource;
   if (src === "suspect") return '<span class="tag tag-p" style="background:#3a1d1d;color:#f87171">异常已剔除</span>';
-  if (src === "exchange_api") return '<span class="tag tag-m" style="background:#123325;color:#34d399">实账</span>';
+  if(src==="partial") return '<span class="tag yel">部分核实 · 估算</span>';
+  if(src==="close_verified") return '<span class="tag">平仓费已核 · 开仓费估算</span>';
+  if(src==="exchange_api"){
+    const orders=row.closeOrders||[...(row.opening||[]),...(row.closing||[])];
+    const fills=orders.filter(x=>x.filled>0);
+    const all=fills.length&&fills.every(x=>Number.isFinite(x.realFeeUsd));
+    return '<span class="tag">'+(all?(row.closeOrders?'平仓费已核':'实账'):'历史核账 · 明细不全')+'</span>';
+  }
   return '<span class="tag" style="background:#1e293b;color:#94a3b8">回执</span>';
 }
 function recoveryBillRow(r) {
@@ -508,11 +576,11 @@ function recoveryBillRow(r) {
   const detailTip = "开仓 " + (Number.isSafeInteger(openN) ? (openN/1e9).toFixed(2)+"U" : "—")
     + " / 回补 " + (Number.isSafeInteger(closeN) ? (closeN/1e9).toFixed(2)+"U" : "—");
   cell(`<span class="s">回补</span><br><small>${bj(r.resolvedAt || r.t)}</small>`, "s", r.id);
-  cell(`<span class="tag" style="background:#332712;color:#fbbf24">${finished ? "单腿·已归零" : "单腿·处理中"}</span>`);
+  cell(`<span class="tag" style="background:#332712;color:#fbbf24">${r.externalClose ? "余仓·已平" : r.auditPending ? "委托·待核对" : finished ? "单腿·已归零" : "单腿·处理中"}</span>`);
   cell(`<b>${r.sym}</b> · ${r.pk}`, "", detailTip);
-  const recAmt = Number.isSafeInteger(openN) ? `${Math.round(openN/1e9)}U` : (Number.isFinite(Number(r.N)) ? `${Math.round(Number(r.N))}U` : "—");
+  const recAmt = Number.isSafeInteger(openN) ? `${(openN/1e9).toFixed(2)}U` : (r.N!=null && Number.isFinite(Number(r.N)) ? `${Math.round(Number(r.N))}U` : "—");
   cell(`<b>${recAmt}</b><br><small class="s">单腿</small>`, "", detailTip);
-  cell(finished ? "已归零" : "处理中", finished ? "s" : "yel");
+  cell(r.auditPending ? "待核对" : finished ? "已归零" : "处理中", finished ? "s" : "yel");
   cell("—", "s", detailTip);
   if (suspect) {
     cell(`<span class="yel">异常已剔除</span><br><small>原回执 ${Number.isFinite(r.u)?sg(r.u,2):"—"}U</small>`, "yel", "单腿回执价格异常，不计入实盘总盈亏");
@@ -523,29 +591,33 @@ function recoveryBillRow(r) {
     cell(finished ? "核账中" : "待结算", "s");
   }
   cell(Number.isSafeInteger(feeN) ? (feeN/1e9).toFixed(4) : "—");
-  cell("—", "s");
+  cell(Number.isFinite(r.fundingU)?sg(r.fundingU,6):"—", "s");
   cell(r.reason || "—", "s");
   return tr.outerHTML;
 }
 function sizeLevCell(row) {
-  const amt = (row.N != null && Number.isFinite(Number(row.N))) ? `${Math.round(Number(row.N))}U` : "—";
+  const amt = (row.N != null && Number.isFinite(Number(row.N))) ? `${Number(row.N).toFixed(2)}U` : "—";
+  if(row.openingAmounts)return `<td title="实际开仓金额，按两腿分别列示"><b>Arcus ${row.openingAmounts[0].toFixed(4)} U</b><br>LT ${row.openingAmounts[1].toFixed(4)} U · ${row.lev}x</td>`;
   let levStr = "";
   if (row.levA && row.levB) levStr = (row.levA === row.levB) ? `${row.levA}x` : `${row.levA}x/${row.levB}x`;
   else if (row.lev) levStr = `${row.lev}x`;
   return `<td><b>${amt}</b>${levStr ? `<br><small class="s">${levStr}</small>` : ""}</td>`;
 }
 function fundingCell(row) {
+  if(Number.isFinite(row.partialFundingU))return `<td>LT ${sg(row.partialFundingU,6)}<br><small class="yel">Arcus 待核</small></td>`;
   if (row.fundingU == null || !Number.isFinite(Number(row.fundingU))) return '<td class="s">—</td>';
   const f = Number(row.fundingU);
   if (Math.abs(f) < 1e-6) return '<td class="s">0.0000</td>';
   return `<td class="${cls(f)}" title="持仓期间两所实际已结资金费合计（正=净收，负=净付，已计入实盘净盈亏）">${sg(f, 4)}</td>`;
 }
 function verifiedCell(row) {
+  if(Number.isFinite(row.partialNetU))return `<td title="缺 Arcus 资金费，未计入已核净盈亏"><b class="${cls(row.partialNetU)}">${sg(row.partialNetU,6)}</b><br><small class="yel">部分已核</small></td>`;
+  if (["partial","close_verified"].includes(row.billSource) && Number.isFinite(row.u)) return `<td class="yel">${sg(row.u,4)}<br>${billSourceTag(row)}</td>`;
   if (row.billSource === "suspect") return '<td class="yel">异常已剔除</td>';
   if (!Number.isSafeInteger(row.pnlVerifiedNano)) return '<td class="s">核账中</td>';
   const value = row.pnlVerifiedNano / 1e9;
   const rev = row.equityReview || {};
-  const revTip = rev.deltaNano != null ? `五所权益变动 ${sg(rev.deltaNano/1e9,4)}U` : "";
+  const revTip = rev.deltaNano != null ? `账户合计权益变动 ${sg(rev.deltaNano/1e9,4)}U` : "";
   return `<td class="${cls(value)}" title="${revTip}"><b>${sg(value,4)}</b> ${billSourceTag(row)}</td>`;
 }
 function trackPnlText(label, trades) {
@@ -579,7 +651,188 @@ async function toggleSymbol(sym, checked){
 }
 window.toggleSymbol = toggleSymbol;
 
+let period13=0, plotKey='', tableKey='';
+const num13=x=>typeof x==='number'&&Number.isFinite(x);
+const esc13=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const vn13=x=>({lt:'Lighter',arcus:'Arcus',aster:'Aster',edgex:'EdgeX',ondo:'Ondo',bp:'Backpack',hl:'HL'}[x]||String(x||'未知平台').toUpperCase());
+function val13(id,x,d=2,signed=false){
+ const n=$(id);n.textContent=num13(x)?(signed?sg(x,d):x.toFixed(d)):'—';
+ if(signed)n.className=num13(x)?cls(x):'';
+}
+function overview13(d,net,n,paired,recovered,all){
+ const l=d.loss||{},eq=l.equityTotal,b=l.baselineTotal,limit=l.limitUsd;
+ const floor=num13(b)&&num13(limit)?b-limit:null;
+ const missing=(l.equityWallets||[]).filter(w=>!(l.baseWallets||[]).includes(w));
+ val13('eq13',eq);val13('start13',b);val13('floor13',floor);
+ val13('pnl13',n?net:null,4,true);
+ $('eqnote13').textContent=l.stale?'权益已过期，等待更新':'交易六所 + HL 权益';
+ $('since13').textContent=(l.baseWallets?.length||'—')+' 个账户 · '+bj(l.baselineAt);
+ $('split13').textContent='配对 '+sg(paired,4)+' / 回补 '+sg(recovered,4);
+ $('limit13').textContent='基准亏损 '+f2(limit)+' U 时全平并停止';
+ $('flag13').textContent=l.triggered?(l.flatten18==='verified'?'已核实全平':l.flatten18==='pending'?'全平处理中':'旧版暂停锁定'):!l.ready||l.stale?'权益待核实':missing.length?'账户范围不一致':'监控中';
+ $('flag13').className=l.triggered?'neg':missing.length||!l.ready||l.stale?'yel':'pos';
+ $('warn13').className=missing.length||l.stale||l.triggered?'warn':'';
+ $('warn13').textContent=missing.length?'基准缺少 '+missing.map(vn13).join('、')+'。当前按 '+f2(b)+' U 计算，不是从当前权益再亏 '+f2(limit)+' U 就暂停。请先核对基准。':'从初始权益 '+f2(b)+' U 起算，当前计入风控的亏损为 '+f2(l.netLoss)+' U。';
+ $('cap13').textContent=f2(limit)+' U';
+ $('dist13').textContent=num13(floor)&&num13(eq)?sg(eq-floor,2)+' U':'—';
+ const ps=d.positions||[],unpaired=d.openPositions||[];
+ const sum=ps.length?ps.every(x=>num13(x.liveU))?ps.reduce((s,x)=>s+x.liveU,0):null:unpaired.length?null:0;
+ val13('float13',sum,4,true);
+ $('held13').textContent=ps.length?ps.length+' 组持仓 · 见下方实时 bp':unpaired.length?'有未配对仓位，请核对':'当前无配对持仓';
+ $('pos13').innerHTML=ps.map(x=>'<div><b>'+esc13(x.sym)+'</b><span>'+esc13(vn13(x.a))+(x.dir==='L'?' 多':' 空')+' / '+esc13(vn13(x.b))+(x.dir==='L'?' 空':' 多')+'</span><strong class="'+cls(x.liveBp)+'">'+(num13(x.liveBp)?(x.liveBp>0?'盈利 ':x.liveBp<0?'亏损 ':'持平 ')+sg(x.liveBp,2)+' bp':'等待报价')+'</strong><b class="'+cls(x.liveU)+'">'+sg(x.liveU,4)+' U</b></div>').join('');
+ const points=all.filter(x=>num13(x.resolvedAt||x.t)&&summarizeExchangeLedger([x]).count).map(x=>[x.resolvedAt||x.t,x.pnlVerifiedNano,x.sym]).sort((a,b)=>a[0]-b[0]);
+ plot13(points,d.snapshotMs||Date.now());
+}
+function plot13(rows,t){
+ const host=$('plot13'),W=Math.max(280,host.clientWidth),R=W-12,L=60,H=147;
+ const data=rows.filter(x=>!period13||x[0]>=t-period13*86400000);
+ const key=JSON.stringify([data,W,period13]);if(key===plotKey)return;plotKey=key;
+ host.onpointermove=host.onpointerleave=null;
+ if(!data.length){host.innerHTML='<div class="s" style="padding:62px 0;text-align:center">此期间没有已计入的结算</div>';$('hover13').textContent='未核实或估算的金额不画入曲线';return}
+ let acc=0;const p=[[data[0][0]-1,0,'起点'],...data.map(x=>[x[0],(acc+=x[1])/1e9,x[2]])];
+ const vals=p.map(x=>x[1]),hi=Math.max(...vals,.01),lo=Math.min(...vals,-.01),Y=v=>10+(hi-v)/(hi-lo)*(H-10),X=i=>L+(R-L)*i/(p.length-1);
+ const color=acc<0?'#ff7984':'#3dd9ad',line=p.map((x,i)=>X(i)+','+Y(x[1])).join(' ');
+ let svg='<defs><linearGradient id="f13" x2="0" y2="1"><stop stop-color="'+color+'" stop-opacity=".28"/><stop offset="1" stop-color="'+color+'" stop-opacity="0"/></linearGradient></defs>';
+ for(let i=0;i<=4;i++){const v=lo+(hi-lo)*i/4,y=Y(v);svg+='<path d="M'+L+' '+y+' H'+R+'" stroke="#26384b"/><text x="2" y="'+(y+4)+'">'+v.toFixed(2)+'</text>'}
+ svg+='<path d="M'+L+' '+Y(0)+' H'+R+'" stroke="#75879a" stroke-dasharray="4 5"/><polygon points="'+L+','+H+' '+line+' '+R+','+H+'" fill="url(#f13)"/><polyline points="'+line+'" fill="none" stroke="'+color+'" stroke-width="2" stroke-linejoin="round"/>';
+ const ticks=Math.min(W<460?2:5,p.length-1);
+ for(let j=0;j<=ticks;j++){const i=Math.round(j*(p.length-1)/ticks);svg+='<text x="'+X(i)+'" text-anchor="'+(!j?'start':j===ticks?'end':'middle')+'" y="172">'+bj(p[i][0]).slice(0,period13===1?11:5)+'</text>'}
+ host.innerHTML='<svg role="img" aria-label="逐笔累计结算盈亏" font-size="11" fill="#94abc1">'+svg+'<circle id="dot13" r="4" fill="'+color+'" stroke="#101a28" stroke-width="1.5"/></svg>';
+ function focus(i){$('dot13').setAttribute('cx',X(i));$('dot13').setAttribute('cy',Y(p[i][1]));$('hover13').textContent=bj(p[i][0])+' · '+p[i][2]+' · 期间累计 '+sg(p[i][1],4)+' U ｜ 按结算顺序 · '+data.length+' 笔'}
+ host.onpointermove=e=>focus(Math.max(0,Math.min(p.length-1,Math.round((e.clientX-host.getBoundingClientRect().left-L)/(R-L)*(p.length-1)))));
+ host.onpointerleave=()=>focus(p.length-1);focus(p.length-1);
+}
+$('range13').onclick=e=>{if(e.target.dataset.r===undefined)return;period13=+e.target.dataset.r;for(const b of $('range13').children)b.classList.toggle('sel',+b.dataset.r===period13);if(lastState)draw(lastState)};
+
+function pending15(r,a){
+ if(!r)return r;
+ const candidates=(Array.isArray(a?.rows)?a.rows:[]).filter(x=>['开仓中','待核对'].includes(x.kind)&&x.sym===r.sym&&x.pk===r.pk&&x.t===r.t&&num13(x.t));
+ const hit=candidates.length===1?candidates[0]:null;
+ return {...r,auditPending:true,detail15:hit};
+}
+function pendingRow15(r){
+ const h=r.detail15,legs=Array.isArray(h?.legs)?h.legs:[];
+ const fmt=v=>num13(v)?String(v):'待核';
+ const line=fn=>legs.map(o=>'<div>'+esc13(fn(o))+'</div>').join('');
+ const pair=String(r.pk||'').split('_').filter(Boolean).map(vn13).join(' × ');
+ const cell=s=>'<td>'+s+'</td>';
+ const issues=legs.map(o=>vn13(o.venue)+' '+[!o.identified?'缺订单标识':'',!o.terminal?'终态未确认':'',!num13(o.filled)?'成交量未知':o.filled>0&&!num13(o.price)?'均价未知':''].filter(Boolean).join(' · ')).filter(x=>!x.endsWith(' '));
+ const info=h?.pendingCheck||r.pendingCheck||r.reason||'等待订单回执及持仓核对';
+ return '<tr>'+cell('<b>'+esc13(r.sym)+'</b><small>委托待核</small><small>'+bj(r.t)+'</small>')+
+ cell(line(o=>vn13(o.venue)+' '+(o.slot==='opening'?'开仓':'减仓')+(o.buy===true?'买':o.buy===false?'卖':'方向待核'))||esc13(pair||'平台待核'))+
+ cell(line(o=>'委托 '+fmt(o.requested)+' / 成交 '+fmt(o.filled)+(o.filled>0?' @ '+fmt(o.price):''))||'无匹配回执')+
+ ['opening','closing'].map(slot=>cell(line(o=>o.slot!==slot?'—':num13(o.filled)&&o.filled>0&&o.price>0&&num13(o.price)?(o.filled*o.price).toFixed(4):o.filled===0&&o.terminal?'0.0000':'待核')||'待核')).join('')+
+ cell('待结算')+cell('未计入')+cell('—')+cell('<span class="yel">'+esc13(info)+'</span><small>'+esc13(issues.join(' / ')||(!legs.length?'缺少匹配的委托详情，成交状态未知':'等待仓位核对'))+'</small>')+'</tr>';
+}
+function trade13({r,index,recovery}){
+ if(r.auditPending&&Object.hasOwn(r,'detail15'))return pendingRow15(r);
+ const rows=[],why=new Set(),more=[],a=r.entryVenueA||r.pk?.split('_')[0],b=r.entryVenueB||r.pk?.split('_')[1];
+ const buy=r.entryBuyA??(/^(买|buy)/i.test(r.dir||'')?true:/^(卖|sell)/i.test(r.dir||'')?false:null);
+ const opens=r.opening||[],closes=(recovery?r.closing:r.closeOrders)||[];
+ const debts=Object.create(null);
+ function group(list,side){
+   for(const o of list){
+    const v=o.venue||'?',q=o.filled,px=o.avgPx;
+    if(!o.terminal||o.quantityConfirmed===false||!num13(q))why.add(vn13(v)+' '+side+'成交量或终态待核');
+    if(!num13(q)||q<=0)continue;
+    const g=debts[v]??={v};
+    const h=g[side]??={q:0,n:0,buy:o.isBuy,ok:true};h.q+=q;
+    if(num13(px)&&px>0)h.n+=q*px;else h.ok=false;
+    if(!num13(o.realFeeUsd)&&!num13(o.fee)&&!r.externalClose)why.add(vn13(v)+' '+side+'手续费无逐笔记录');
+   }
+ }
+ group(opens,'开仓');group(closes,'平仓');
+ const keys=recovery?Object.keys(debts):[...new Set([a,b,...Object.keys(debts)].filter(Boolean))];
+ for(const v of keys){
+   const g=debts[v]||{},o=g['开仓'],c=g['平仓'];
+   const long=o?.buy??(typeof c?.buy==='boolean'?!c.buy:buy===null?null:v===a?buy:!buy);
+   const op=o?(o.ok?o.n/o.q:null):recovery?null:v===a?r.entryPriceA:r.entryPriceB;
+   const cp=c?.ok?c.n/c.q:null;
+   const oq=o?.q??(recovery?null:r.qty);
+   if(!num13(op))why.add(vn13(v)+' 缺开仓均价');
+   if(!num13(cp))why.add(vn13(v)+' '+(r.phase&&r.phase!=='closed'?'尚未确认平仓':'缺平仓成交明细'));
+   const idx=v===a?0:1;
+   const on=r.openingAmounts?.[idx]??(num13(op)&&num13(oq)?op*oq:null);
+   rows.push({v,long,op,cp,on,cn:c?.ok?c.n:null,q:oq,cq:c?.q});
+ }
+ if(!rows.length)why.add('尚无可核实的成交明细');
+ if(r.partialNetU!=null)why.add('Arcus 资金费缺失，仅显示已知净额');
+ if(!recovery&&r.billSource==='close_verified')why.add('开仓手续费为估算值');
+ if(r.billSource==='partial')why.add('未取得完整的双腿结算凭证');
+ if(!num13(r.fundingU)&&r.partialNetU==null)why.add('无独立资金费记录');
+ if(r.billSource==='suspect')why.add('回执金额异常，已从汇总剔除');
+ if(r.entryPriceSource)more.push('价格来源 · '+r.entryPriceSource);
+ const money=x=>num13(x)?x.toFixed(4):'—',price=x=>num13(x)?String(+x.toFixed(8)):'—';
+ const name=v=>esc13(vn13(v));
+ for(const l of rows)more.push(vn13(l.v)+' 开仓数量 '+price(l.q)+' / 平仓数量 '+price(l.cq));
+ const lines=fn=>rows.map(x=>'<div>'+fn(x)+'</div>').join('')||'—';
+ const confirmed=summarizeExchangeLedger([r]).count===1;
+ const net=num13(r.partialNetU)?r.partialNetU:confirmed?r.pnlVerifiedNano/1e9:r.billSource==='suspect'?null:r.u;
+ const bp=num13(net)&&num13(r.N)&&r.N>0&&!recovery&&r.partialNetU==null?net/r.N*10000:null;
+ const fee=recovery?r.recoverySettlement?.feeNano/1e9:r.knownFeesU??r.fees;
+ if(!num13(fee))why.add('手续费总额待核对');
+ const reasons=[...why];
+ const note=confirmed?'已计入累计盈亏，缺失明细不能独立复算。':'未计入累计盈亏。';
+ const status=confirmed?'已计入':r.partialNetU!=null?'部分已核':r.billSource==='suspect'?'异常剔除':num13(net)?'估算':'待核实';
+ const kind=recovery?(r.externalClose?'余仓已平':r.auditPending?'委托待核':r.flatVerified?'单腿已平':'回补中'):r.track==='maker'?'双轨挂单':'主轨吃单';
+ const key=esc13([r.id||r.sym,r.t,index].join('-'));
+ return '<tr><td><b>'+esc13(r.sym)+'</b> <small>'+kind+(index?' #'+index:'')+'</small><small>'+bj(r.resolvedAt||r.t)+'</small></td>'+
+ '<td>'+lines(l=>'<b class="'+(l.long===true?'pos':l.long===false?'neg':'yel')+'">'+(l.long===true?'多':l.long===false?'空':'待核')+'</b> '+name(l.v))+'</td>'+
+ '<td>'+lines(l=>price(l.op)+' → '+price(l.cp))+'</td>'+
+ '<td>'+lines(l=>money(l.on))+(r.N&&!rows.some(l=>num13(l.on))?'<small>记录约 '+money(r.N)+'/腿</small>':'')+'</td>'+
+ '<td>'+lines(l=>money(l.cn))+'</td>'+
+ '<td>'+money(fee)+'<small>'+(num13(r.partialFundingU)?'LT '+money(r.partialFundingU):money(r.fundingU))+'</small></td>'+
+ '<td><b class="'+cls(net)+'">'+sg(net,4)+'</b><small>'+status+'</small></td>'+
+ '<td><b class="'+cls(bp)+'">'+(num13(bp)?sg(bp,2):'—')+'</b><small>'+(r.lev?r.lev+'× ':'')+(r.hold?dur(r.hold):'')+'</small></td>'+
+ '<td><details data-bill="'+key+'"><summary class="'+(reasons.length?'need13':'')+'">'+esc13(reasons[0]||'查看结算明细')+(reasons.length>1?' ＋'+(reasons.length-1):'')+'</summary>'+
+ [...reasons, ...(reasons.length?[note]:[]), ...more, r.reason].filter(Boolean).map(x=>'<div>'+esc13(x)+'</div>').join('')+'</details></td></tr>';
+}
+function ledger13(rows){
+ const key=JSON.stringify(rows);if(tableKey===key)return;
+ const expanded=new Set([...$('tb').querySelectorAll('details[open]')].map(x=>x.dataset.bill));
+ $('tb').innerHTML=rows.map(trade13).join('')||'<tr><td colspan="9">暂无该分类成交</td></tr>';
+ for(const el of $('tb').querySelectorAll('details'))el.open=expanded.has(el.dataset.bill);
+ tableKey=key;
+}
+function risk16(d){
+ const a=d.executionAudit,l=d.loss||{},rows=Array.isArray(a?.rows)?a.rows:[],lines=[],n=Number.isFinite;
+ const unknown=!a||a.error||!Array.isArray(a.rows)||rows.some(r=>['账户数据过期','仓位未知'].includes(r.kind));
+ const important=rows.filter(r=>['待核对','单腿','开仓中','仓位差异'].includes(r.kind));
+ if(d.pendingExposure)lines.push('⚠ '+d.pendingExposure);
+ if(l.triggered)lines.push('新开仓已锁定 · '+(l.triggeredAt?bj(l.triggeredAt)+' ':'')+(n(l.triggeredLoss)?'触发时净亏 '+l.triggeredLoss.toFixed(4)+' U':'')+' ｜ '+(l.detail18||'旧版锁定记录，等待最新权益核实'));
+ else if(l.ready&&n(l.limitUsd)&&l.netLoss>=l.limitUsd)lines.push('账户亏损触线 · 暂停新开仓核验中');
+ if(unknown)lines.push('账户或核对数据不完整，仓位待核实');
+ if(d.pendingRecovery&&!important.some(r=>r.sym===d.pendingRecovery.sym))lines.push(d.pendingRecovery.sym+' · 回执待核，单腿保护状态未知');
+ const seen=new Set();
+ for(const r of important){
+   const key=r.sym+'@'+r.vid;
+   if(r.kind==='仓位差异'&&seen.has(key))continue;
+   const heading=r.kind==='单腿'?(r.exitPending?'减仓已提交 · 回执待核':r.armed?'追踪止盈中':'单腿保护已登记 · 止损 '+(r.stopBp??-15)+' bp / 超时 '+(r.maxSec??180)+' 秒'):
+    r.kind==='待核对'?'待核对 · '+(r.pendingCheck||'回执待核'):r.kind;
+   lines.push(r.sym+'  '+heading);
+   for(const o of r.legs||[])if(r.kind==='待核对')lines.push(o.venue+' '+(o.buy===true?'买':o.buy===false?'卖':'方向待核')+'委托 '+(o.requested??'待核')+' · 成交 '+(o.filled??'待核')+(o.terminal?'':' · 终态未知'));
+   const snaps=r.snapshots?.length?r.snapshots:(d.openPositions||[]).filter(p=>p.sym===r.sym&&(!r.vid||r.vid===p.vid)).map(p=>({venue:p.vid,qty:p.qty}));
+   for(const x of snaps){
+     const k=r.sym+'@'+x.venue;
+     if(seen.has(k))continue;
+     seen.add(k);
+     let str=x.venue+' · '+(!n(x.qty)?'仓位未知':x.qty===0?'空仓':(x.qty>0?'多 ':'空 ')+Math.abs(x.qty));
+     if(x.qty&&x.entry>0)str+='  持仓均价 '+x.entry+' · 开仓名义额 '+Math.abs(x.qty*x.entry).toFixed(4)+' U';
+     if(n(x.bp)&&n(x.gross))str+='  可平参考价 '+x.mark+' · 浮盈亏 '+x.gross.toFixed(4)+' U / '+x.bp.toFixed(1)+' bp（未扣费）';
+     else if(x.qty)str+=' · 浮盈亏待核';
+     lines.push(str);
+   }
+   if(!snaps.length&&r.kind==='仓位差异')lines.push(r.vid+' 仓位 '+(r.qty??'未知'));
+ }
+ return {text:lines.join('\n'),blocked:!!(unknown||important.length||d.pendingRecovery)};
+}
 function draw(d){
+  let report16={blocked:true,text:'仓位风险数据不可用，请核对交易所'};
+  try{report16=risk16(d)}catch(e){console.error('risk render failed')}
+  const riskNode=document.getElementById('risk16');
+  if(riskNode.textContent!==report16.text)riskNode.textContent=report16.text;
+  riskNode.hidden=!report16.text;
+try{showAudit(d.executionAudit)}catch(e){console.error("audit render failed")};
   lastState = d; buildAdv();
   const L = d.live || {}, c = d.cfg || {}, loss = d.loss || {}, pf = d.perf || {};
   const isLive = d.mode === "live";
@@ -604,7 +857,7 @@ function draw(d){
   $("mLive").textContent = isLive ? "实盘运行中" : "开启实盘";
   $("mStop").classList.toggle("active", d.mode === "stopped"); $("mStop").disabled = (d.mode === "stopped");
   $("mStop").textContent = d.mode === "stopped" ? "已停止开仓" : "停止新开仓";
-  $("syncTime").textContent = "刷新于 " + bj(Date.now());
+  $("syncTime").textContent = "刷新于 " + bj(d.snapshotMs||Date.now());
 
   if (d.alert){ $("alertBar").style.display="block"; $("alertBar").textContent="⚠️ "+d.alert; }
   else { $("alertBar").style.display="none"; }
@@ -643,11 +896,11 @@ function draw(d){
     " U（已核 "+paid.count+"/"+recoveries.length+"，异常回执自动剔除）";
   const eq = loss.equityTotal;
   const nl = Number(loss.netLoss || 0), lim = Number(loss.limitUsd || 5);
-  const rem = Math.max(0, lim - nl);
+  const rem = num13(eq)&&num13(loss.baselineTotal)?Math.max(0,eq-loss.baselineTotal+lim):null;
   $("totEq").textContent = f2(eq) + " U";
-  $("lossBadge").textContent = loss.triggered ? "已触发止损" : (loss.ready ? "五所活跃风控就绪" : "等待五所权益");
+  $("lossBadge").textContent = loss.triggered ? (loss.flatten18==='verified'?'全平已核实':loss.flatten18==='pending'?'全平处理中':'已暂停新开仓') : (loss.ready ? "风控在线" : "等待权益更新");
   $("lossBadge").className = "s " + (loss.triggered ? "neg" : (loss.ready ? "pos" : "yel"));
-  $("lossSub").textContent = `五所净亏 ${f2(nl)} / 上限 ${f2(lim)} U ｜ 剩余缓冲 ${f2(rem)} U`;
+  $("lossSub").textContent = `账户合计净亏 ${f2(nl)} / 上限 ${f2(lim)} U ｜ 剩余缓冲 ${f2(rem)} U`;
   const lpct = lim > 0 ? Math.max(0, Math.min(100, nl / lim * 100)) : 0;
   $("lossFill").style.width = lpct.toFixed(1) + "%";
   $("lossFill").style.background = lpct > 80 ? "var(--r)" : (lpct > 50 ? "var(--y)" : "var(--g)");
@@ -671,9 +924,9 @@ function draw(d){
       const vName = v => ({arcus:"Arcus", lt:"Lighter", aster:"Aster", edgex:"EdgeX", bp:"Backpack", xyz:"HL-xyz", io:"HL-io", ondo:"Ondo"}[v] || v);
       const aNm = vName(x.a), bNm = vName(x.b);
       const buyA = (x.dir === "L");
-      const aAct = buyA ? `<span class="pos">买 ${aNm}</span>` : `<span class="neg">卖 ${aNm}</span>`;
-      const bAct = buyA ? `<span class="neg">卖 ${bNm}</span>` : `<span class="pos">买 ${bNm}</span>`;
-      const fmtP = p => (p == null ? "—" : Number(p).toFixed(2));
+      const aAct = buyA ? `<span class="pos">多 ${aNm}</span>` : `<span class="neg">空 ${aNm}</span>`;
+      const bAct = buyA ? `<span class="neg">空 ${bNm}</span>` : `<span class="pos">多 ${bNm}</span>`;
+      const fmtP = p => (p == null ? "—" : String(+Number(p).toFixed(8)));
       const aPnl = x.legAU == null ? "" : ` <b class="${cls(x.legAU)}">(${sg(x.legAU,3)}U)</b>`;
       const bPnl = x.legBU == null ? "" : ` <b class="${cls(x.legBU,3)}">(${sg(x.legBU,3)}U)</b>`;
       const priceHtml = `<div style="text-align:left;line-height:1.55;font-size:12px">
@@ -690,7 +943,7 @@ function draw(d){
         ? `<div class="s">两所价差：开 ${sg(openDiff,2)}$ → 现 ${sg(curDiff,2)}$</div>`
         : "";
       const notl = Number(x.N || 0);
-      const liveU = Number(x.liveU || 0), liveBp = Number(x.liveBp || 0);
+      const liveU = x.liveU ?? null, liveBp = x.liveBp ?? null;
       const fundU = Number(x.fundingU || 0);
       const fundHtml = Math.abs(fundU) >= 0.0005 ? `<div class="${cls(fundU)}" style="font-size:11px">已结资金费 ${sg(fundU,4)}U</div>` : "";
       const pkU = (x.peakBp > -900) ? (notl * Number(x.peakBp) / 1e4) : null;
@@ -725,7 +978,7 @@ function draw(d){
         <td style="text-align:left"><div style="font-size:12.5px">${plainRule}</div>${diffSub}</td>
         <td>
           <div class="${cls(liveU)}" style="font-size:15px"><b>${sg(liveU,4)} U</b></div>
-          <div class="s">${sg(liveBp,1)}bp${pkU!=null ? ` · 曾最高 ${sg(pkU,3)}U` : ""}</div>
+          <div class="${cls(liveBp)}" style="font-size:17px;font-weight:700">${sg(liveBp,2)} bp${pkU!=null ? ` · 曾最高 ${sg(pkU,3)}U` : ""}</div>
           ${fundHtml}
         </td>
         <td style="text-align:left">
@@ -736,15 +989,16 @@ function draw(d){
     }).join("");
   } else {
     $("activePosCard").style.display = "none";
-    const flat = openPos.length === 0 && (d.wallets||[]).every(w => w.equity != null);
+    const flat = !report16.blocked && Array.isArray(d.openPositions) && !openPos.length && loss.ready && !loss.stale && d.wallets?.length>0 && d.wallets.every(w => Number.isFinite(w.equity));
     $("posTag").textContent = flat ? `0 / ${maxC} 仓` : (openPos.length ? "有持仓" : "核验中");
-    $("posHead").textContent = flat ? "五所空仓待机" : (openPos.length ? `发现 ${openPos.length} 笔链上仓位` : "待刷新持仓");
+    $("posHead").textContent = loss.flatten18==='pending'?'全平核实中':flat ? (loss.triggered?"已暂停新开仓 · 空仓":"六所空仓待机") : (openPos.length ? `发现 ${openPos.length} 笔链上仓位` : "待刷新持仓");
     $("posHead").className = "v " + (flat ? "pos" : (openPos.length ? "neg" : "yel"));
     $("posDetail").textContent = flat ? `Arcus / Lighter / Aster / EdgeX / Backpack / Ondo 全部 ${totCnt || 22} 币种持仓为 0` : openPos.map(x=>`${x.sym}/${x.vid}:${x.qty}`).join(" ｜ ");
   }
 
   if (!cfgInit && c.openBp != null){
     cfgInit = true;
+    $("save").disabled=false;
     $("q_openBp").value = c.openBp;
     $("q_maxOpenBp").value = c.maxOpenBp ?? 500;
     $("q_margin").value = c.margin;
@@ -824,33 +1078,36 @@ function draw(d){
   const tracks = [trackPnlText("主轨", tkTrades), trackPnlText("双轨制", mkTrades)];
   if (unknownTrades.length) tracks.push(trackPnlText("未分类", unknownTrades));
   $("trackSplitStat").textContent = "已对账净盈亏 ｜ " + tracks.join(" ｜ ");
-  const rows = billRows(liveTrades, recoveries, d.pendingRecovery, tradeFilter);
-  $("tb").innerHTML = rows.length ? rows.map(({r,index,recovery})=>recovery ? recoveryBillRow(r) : `<tr>
-    <td><b>#${index}</b><br><small class="s">${bj(r.t)}</small></td>
-    <td>${r.track === "maker" || r.track === "taker" ? `<span class="tag ${r.track==="maker"?"tag-p":"tag-m"}">${r.track==="maker"?"双轨挂单":"主轨吃单"}</span>` : '<span class="tag">其他</span>'}</td>
-    <td style="text-align:left"><b>${r.pair||""}</b><br><small class="s">${r.dir||""}</small></td>
-    ${sizeLevCell(r)}
-    <td>${dur(r.hold)}</td>
-    <td class="${cls(r.bp)}" title="入场 ${sg(r.inS)}bp / 出场 ${sg(r.outS)}bp / 滑点 ${r.slipBp==null?"—":sg(r.slipBp)}bp / 耗时 ${r.openMs==null?"—":Math.round(r.openMs)+"ms"}"><b>${sg(r.bp)}bp</b></td>
-    ${verifiedCell(r)}
-    <td class="s">${r.fees==null?"—":Number(r.fees).toFixed(4)}</td>
-    ${fundingCell(r)}
-    <td style="text-align:left">${r.reason||"—"}</td>
-  </tr>`).join("") : '<tr><td colspan="10" class="s">暂无该分类实盘成交</td></tr>';
+  const rows = billRows(liveTrades, recoveries, pending15(d.pendingRecovery,d.executionAudit), tradeFilter);
+  $("trackSplitStat").textContent += " ｜ 当前筛选 "+rows.length+" 条 ｜ 新版估算未计入已核汇总";
+
+  overview13(d,totalNet,verified.count+paid.count,verified.total,paid.total,[...liveTrades,...recoveries]);
+  ledger13(rows);
 
   const ol = [...(d.olog||[])].reverse().slice(0, 80);
   $("ol").innerHTML = ol.map(e=>`<tr><td>${bj(e.t)}</td><td class="${e.kind==="err"?"neg":e.kind==="fill"?"pos":""}">${e.kind||""}</td><td style="text-align:left;white-space:normal">${e.msg||""}</td></tr>`).join("");
 }
 
+let requestNo=0, renderedNo=0, newestSnapshot=0;
 async function loop(){
-  try{ const d = await api("/api/state"); draw(d); }
-  catch(e){ $("statusPill").className="pill err"; $("statusTxt").textContent="连接异常"; $("alertBar").style.display="block"; $("alertBar").textContent=e.message; }
+  const n=++requestNo;
+  try{
+    const d=await api("/api/state");
+    if(n<=renderedNo || (d.snapshotMs && d.snapshotMs<newestSnapshot))return;
+    renderedNo=n;
+    newestSnapshot=d.snapshotMs||newestSnapshot;
+    draw(d);
+  }catch(e){
+    if(n<renderedNo)return;
+    renderedNo=n;
+    $("statusPill").className="pill err"; $("statusTxt").textContent="连接异常"; $("alertBar").style.display="block"; $("alertBar").textContent=e.message;
+  }
 }
 setInterval(loop, 1500); loop();
 window.addEventListener("resize", ()=>{ if(lastState) drawChart(lastState.series, lastState.cfg?.openBp||12, lastState.cfg?.medMin||120); });
 
 $("mLive").onclick = async () => {
-  if (!confirm("确认开启美股多标的跨所实盘自动套利？")) return;
+  if (!confirm("确认开启自动交易？账户亏损触线会自动全平，请先核对基准和限额。")) return;
   try{ await api("/api/mode", {mode:"live"}); loop(); } catch(e){ alert(e.message); }
 };
 $("mStop").onclick = async () => {
@@ -918,11 +1175,12 @@ $("save").onclick = async () => {
 $("lossSave").onclick = async () => {
   const v = Number($("lossLimit").value);
   if (!isFinite(v) || v <= 0){ $("lossMsg").textContent="请输入正数"; return; }
+  if(!confirm('将全平线设为基准亏损 '+v+' U。达到限额将自动撤单并全平，确认保存？'))return;
   try{ await api("/api/loss-limit", {limitUsd: v}); $("lossMsg").textContent="✅ 已保存"; loop(); }
   catch(e){ $("lossMsg").textContent="❌ "+e.message; }
 };
 $("lossReset").onclick = async () => {
-  if (!confirm("确认以当前五所实时总权益重新设定亏损基线？")) return;
+  if (!confirm("确认以当前全部账户实时总权益重新设定亏损基线？")) return;
   try{ await api("/api/loss-baseline/reset", {confirm: true}); $("lossMsg").textContent="✅ 基线已重置"; loop(); }
   catch(e){ $("lossMsg").textContent="❌ "+e.message; }
 };

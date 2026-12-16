@@ -374,6 +374,8 @@ def redact_tree(obj):
 
 # ------------------------- Persistent State -------------------------
 
+import anth_fast10 as _fast
+
 class State:
     def __init__(self):
         self.mode = "stopped"
@@ -403,6 +405,8 @@ class State:
             resetAt=None,
         )
         self._save_lock = threading.Lock()
+        from concurrent.futures import ThreadPoolExecutor
+        self._wal_executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="order-wal")
         self._wal_lock = threading.Lock()
         self._bkt_lock = threading.Lock()
         self._state_dirty = False
@@ -414,11 +418,28 @@ class State:
         return self.positions[0] if self.positions else None
 
     def load(self):
-        if not STATE_F.exists():
-            return
+        self._seq=0
+        self._quarantine=False
+        state_saved_at=-1
+        wd={}
+        try:
+            wd=json.loads(WAL_F.read_text(encoding="utf-8"))
+            if not isinstance(wd,dict) or "entryIntent" not in wd or int(wd.get("ts",0))<=0:
+                raise ValueError()
+            if wd["entryIntent"] is not None and not isinstance(wd["entryIntent"],dict):
+                raise ValueError()
+            if not isinstance(wd.get("closeJournals",{}),dict):
+                raise ValueError()
+        except Exception:
+            self._quarantine=True
+            wd={}
+
         try:
             d = json.loads(STATE_F.read_text(encoding="utf-8"))
+            if not isinstance(d,dict) or int(d.get("savedAt",0))<=0: raise ValueError()
             self.mode = d.get("mode", "stopped")
+            if any(not isinstance(d.get(k,[]),list) for k in ("positions","single_legs","recoveries","trades")): raise ValueError()
+            if d.get("entryIntent") is not None and not isinstance(d["entryIntent"],dict):raise ValueError()
             raw_cfg = d.get("cfg") or {}
             merged = dict(DEF_CFG)
             if isinstance(raw_cfg, dict):
@@ -482,31 +503,56 @@ class State:
             self.alert = d.get("alert")
             if isinstance(d.get("loss"), dict):
                 self.loss.update(d["loss"])
-            if WAL_F.exists():
-                try:
-                    wd = json.loads(WAL_F.read_text(encoding="utf-8"))
-                    if isinstance(wd, dict) and int(wd.get("ts") or 0) > state_saved_at:
-                        if "entryIntent" in wd:
-                            self.entryIntent = wd.get("entryIntent") or None
-                        cj_map = wd.get("closeJournals") or {}
-                        if isinstance(cj_map, dict):
-                            for p in self.positions:
-                                pid = p.get("id")
-                                if pid in cj_map:
-                                    p["closeJournal"] = cj_map[pid]
-                except Exception as we:
-                    log.warning("WAL load warning: %s", we)
         except Exception as e:
-            log.warning("State load warning: %s", e)
+            self._quarantine=True
+            log.warning("State load warning: %s", type(e).__name__)
+        try:
+            ss=int(d.get("seq",0)) if state_saved_at>=0 else 0
+            ws=int(wd.get("seq",0))
+            self._seq=max(ss,ws)
+            delta=ws-ss if (ws or ss) else int(wd.get("ts",0))-state_saved_at
+            if wd and delta>=0:
+                wi=wd.get("entryIntent")
+                prev=getattr(self,"entryIntent",None)
+                if delta==0 or (wi and prev and wi.get("id")!=prev.get("id")):
+                    self._quarantine=True
+                if wi or (delta>0 and not self._quarantine):
+                    self.entryIntent=wi
+                cj=dict(wd.get("closeJournals") or {})
+                for p in getattr(self,"positions",[]):
+                    if p.get("id") in cj:
+                        p["closing"]=cj.pop(p["id"])
+                if cj:self._quarantine=True
+        except Exception:
+            self._quarantine=True
+        if self._quarantine:
+            self.mode="stopped"
+            self.alert="启动文件异常或先后顺序不明，保留原文件，禁止交易，请核对订单"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
     def _snapshot_json(self) -> str:
-        payload = dict(
+        self._seq=getattr(self,"_seq",0)+1
+        payload = dict(seq=self._seq,
             savedAt=now_ms(),
             mode=self.mode,
             cfg=dict(self.cfg),
             pos=self.pos,
             positions=list(self.positions),
-            entryIntent=self.entryIntent,
+            entryIntent=None if getattr(self,"_entry_waiter",None) is not None and self.entryIntent is getattr(self,"_flush_owner",None) else self.entryIntent,
             single_legs=[{k: v for k, v in sl.items() if not str(k).startswith("_")} for sl in list(self.single_legs)],
             recoveries=list(self.recoveries[-500:]),
             trades=list(self.trades[-500:]),
@@ -523,43 +569,116 @@ class State:
     def _write_atomic(self, target: Path, raw: str, lock: threading.Lock):
         with lock:
             tmp = target.with_suffix(".json.tmp")
-            tmp.write_text(raw, encoding="utf-8")
-            try:
-                os.chmod(tmp, 0o600)
-            except Exception:
-                pass
-            os.replace(tmp, target)
+            if getattr(self,"_quarantine",False) and target in (STATE_F,WAL_F):
+                raise RuntimeError("state quarantined")
+            with tmp.open("w",encoding="utf-8") as f:
+                os.fchmod(f.fileno(),0o600)
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp,target)
+            fd=os.open(str(target.parent),os.O_RDONLY|os.O_DIRECTORY)
+            try: os.fsync(fd)
+            finally: os.close(fd)
+
+
+
+
+
 
     def _write_json(self, raw: str):
         self._write_atomic(STATE_F, raw, self._save_lock)
 
-    def save_wal(self):
-        """Ultra-fast (<0.3ms) crash-safe WAL for hot order dispatch paths (entryIntent + closeJournals only)."""
-        try:
-            cjs = {p["id"]: p.get("closeJournal") for p in list(self.positions) if isinstance(p, dict) and p.get("id") and p.get("closeJournal")}
-            raw = json.dumps(dict(ts=now_ms(), entryIntent=self.entryIntent, closeJournals=cjs), ensure_ascii=False)
-            self._write_atomic(WAL_F, raw, self._wal_lock)
-        except Exception as err:
-            log.warning("WAL save warning: %s", err)
+    def _submit_wal(self):
+        # Freeze on the event loop. A single FIFO worker owns all disk operations.
+        cjs = {p["id"]: p["closing"] for p in self.positions
+               if isinstance(p,dict) and p.get("id") and p.get("closing")}
+        start=time.perf_counter_ns()
+        self._seq=getattr(self,"_seq",0)+1
+        raw=_fast.freeze(dict(seq=self._seq,ts=now_ms(),entryIntent=self.entryIntent,closeJournals=cjs))
+        _fast.record("wal.freeze",start)
+        return self._wal_executor.submit(self._write_atomic,WAL_F,raw,self._wal_lock)
 
+    def save_wal(self):
+        try:
+            future=self._submit_wal()
+            def done(f):
+                if f.cancelled() or f.exception() is not None:
+                    self.mode="stopped"
+                    self.alert="预写日志失败，停止新开仓，请核对订单"
+            asyncio_loop=asyncio.get_running_loop()
+            future.add_done_callback(lambda f:asyncio_loop.call_soon_threadsafe(done,f))
+            return True
+
+        except Exception as err:
+            log.warning("WAL save warning: %s",type(err).__name__)
+            return False
+
+    async def save_wal_async(self):
+        try:
+            await asyncio.shield(asyncio.wrap_future(self._submit_wal()))
+            return True
+        except Exception as err:
+            log.warning("WAL save warning: %s",type(err).__name__)
+            return False
+
+    async def flush_entry_state(self):
+        # Keep a single snapshot writer. A write already running cannot acknowledge
+        # a later request. Wake the coalescing timer only after both orders finish.
+        if getattr(self,"_entry_waiter",None) is not None:
+            return False
+        wake = getattr(self,"_entry_wake",None)
+        if wake is None:
+            self._entry_wake = wake = asyncio.Event()
+        waiter = asyncio.get_running_loop().create_future()
+        self._flush_owner = getattr(self,"entryIntent",None)
+        self._entry_waiter = waiter
+        wake.set()
+        self._schedule_state_flush()
+        return await asyncio.shield(waiter)
     async def _flush_state_loop(self):
         try:
             # Yield briefly so any immediately-following V.order() dispatches first with 0ms stall
-            await asyncio.sleep(0.02)
+            if getattr(self,"_entry_wake",None) is None:
+                self._entry_wake=asyncio.Event()
+            if not self._entry_wake.is_set():
+                try:
+                    await asyncio.wait_for(self._entry_wake.wait(),.02)
+                except asyncio.TimeoutError:
+                    pass
             while self._state_dirty:
                 self._state_dirty = False
+                waiter = getattr(self,"_entry_waiter",None)
+                self._entry_wake.clear()
                 raw = self._snapshot_json()
                 await asyncio.to_thread(self._write_json, raw)
+                if waiter is not None:
+                    self._entry_waiter = None
+                    self._flush_owner = None
+                    if not waiter.done():
+                        waiter.set_result(True)
                 if self._state_dirty:
-                    await asyncio.sleep(0.05)
+                    if not self._entry_wake.is_set():
+                        try:
+                            await asyncio.wait_for(self._entry_wake.wait(),.05)
+                        except asyncio.TimeoutError:
+                            pass
         except Exception as err:
+            pending=getattr(self,"_entry_waiter",None)
+            if pending is not None:
+                self._entry_waiter=None
+                self._flush_owner=None
+                self._entry_wake.clear()
+                if not pending.done():
+                    pending.set_result(False)
             log.warning("Async state flush warning: %s", err)
         finally:
             self._state_flush_task = None
-            if self._state_dirty:
+            if self._state_dirty and not asyncio.current_task().cancelling():
                 self._schedule_state_flush()
 
     def _schedule_state_flush(self):
+        if getattr(self,"_quarantine",False): return
         self._state_dirty = True
         try:
             loop = asyncio.get_running_loop()
@@ -630,6 +749,8 @@ class State:
 
 
 S = State()
+# A new process requires an explicit live request and full venue reconciliation.
+S.mode="stopped"
 
 
 def active_leverage() -> int:
@@ -705,15 +826,21 @@ class MultiBooks:
         self.lt_b = {s: {} for s in SYM_ORDER}
         self.lt_a = {s: {} for s in SYM_ORDER}
         self.lt_t = {s: 0 for s in SYM_ORDER}
+        self._lt_sorted = {}
         self.fund = {s: {} for s in SYM_ORDER}
         self.ws_conn = {"arcus": False, "hl": False, "lt": False, "aster": False, "edgex": False, "bp": False, "ondo": False}
         self.ws_msg_t = {"arcus": 0, "hl": 0, "lt": 0, "aster": 0, "edgex": 0, "bp": 0, "ondo": 0}
 
     def get(self, sym: str, vid: str):
         if vid == "lt":
-            bids = sorted(((float(k), v) for k, v in self.lt_b[sym].items() if v > 0), reverse=True)
-            asks = sorted(((float(k), v) for k, v in self.lt_a[sym].items() if v > 0))
-            return dict(bids=bids, asks=asks, t=self.lt_t[sym])
+            cached = self._lt_sorted.get(sym)
+            if cached is not None:
+                return cached
+            bids = _fast.book(self.lt_b[sym],True)
+            asks = _fast.book(self.lt_a[sym],False)
+            view = dict(bids=bids,asks=asks,t=self.lt_t[sym])
+            self._lt_sorted[sym]=view
+            return view
         return self.books[sym].get(vid) or dict(bids=[], asks=[], t=0)
 
     def top(self, sym: str, vid: str):
@@ -883,6 +1010,169 @@ def pair_margin_room(wa: str, wb: str):
 
 
 # ------------------------- Arcus WS Order/RPC Multiplexing -------------------------
+
+# Arcus opening orders only. No heuristic ownership from symbol, size or wall-clock proximity.
+_arc_tasks=set()
+_arc_running=set()
+_arc_retry_at=0.
+
+def _arc_track(coro):
+    task=asyncio.create_task(coro)
+    _arc_tasks.add(task)
+    task.add_done_callback(_arc_tasks.discard)
+
+def _arc_owner(it,o):
+    return (it is not None and S.entryIntent is it and not it.get("closing")
+            and any(row is o for row in it.get("opening",[]))
+            and o.get("venue")=="arcus" and not o.get("terminal"))
+
+def _arc_link(v,body,ts):
+    it=S.entryIntent
+    if not it or body.get("reduceOnly") or it.get("closing"):
+        return
+    mid=int(body["marketId"])
+    if mid!=int(v.arc_spec[it["sym"]]["id"]):
+        return
+    rows=[o for o in it.get("opening",[]) if _arc_owner(it,o) and not o.get("oid")
+          and not o.get("wireNs") and o.get("isBuy") is (body["orderSide"]=="BUY")
+          and Decimal(str(o["requestedQty"]))==Decimal(str(body["quantity"]))]
+    if len(rows)!=1:
+        return
+    o=rows[0]
+    o.update(wireNs=str(ts),wireMarket=mid,wirePx=str(body["price"]),wireSide=body["orderSide"])
+    return it,o
+
+def _arc_match(o,rows):
+    matches=[]
+    if not isinstance(rows,list) or not (o.get("wireNs") or o.get("oid")):
+        return
+    for r in rows:
+        if not isinstance(r,dict):
+            return
+        oid=str(r.get("orderId") or "")
+        if not oid or not oid.isascii() or not oid.isalnum() or len(oid)>128:
+            continue
+        if str(r.get("marketId"))!=str(o["wireMarket"]):
+            continue
+        if r.get("side",r.get("orderSide"))!=o["wireSide"] or r.get("reduceOnly") not in (None,False):
+            continue
+        if o.get("oid"):
+            if str(o["oid"])!=oid:
+                continue
+        else:
+            # Require the exact signed nanosecond timestamp echoed by the venue.
+            stamp=r.get("clientTimestamp",r.get("signedTimestamp"))
+            if not isinstance(stamp,(str,int)) or str(stamp)!=o["wireNs"] or len(str(stamp))!=19:
+                continue
+            if Decimal(str(r.get("quantity",r.get("originalSize"))))!=Decimal(str(o["requestedQty"])):
+                continue
+            if Decimal(str(r.get("price")))!=Decimal(o["wirePx"]):
+                continue
+        matches.append(oid)
+    if len(matches)==1:
+        return matches[0]
+
+async def _arc_watch(v,it,o):
+    global _arc_retry_at
+    key=id(o)
+    if key in _arc_running or not _arc_owner(it,o):
+        return
+    _arc_running.add(key)
+    try:
+        for delay in (.20,.30,.65,1.4):
+            await asyncio.sleep(delay)
+            if not _arc_owner(it,o) or time.monotonic()<_arc_retry_at:
+                return
+            try:
+                async with v.session().get(ARCUS_REST+"/v1/openOrders",
+                      params={"address":ARCUS_ADDR,"accountIndex":ARCUS_AI},
+                      allow_redirects=False,timeout=1.2) as res:
+                    if res.status==429:
+                        _arc_retry_at=time.monotonic()+max(5.,float(res.headers.get("Retry-After","5")))
+                        S.note("err",f"{it['sym']} Arcus 查单限频，保留待核")
+                        return
+                    if res.status!=200:
+                        continue
+                    data=await res.json()
+                if not isinstance(data,dict) or data.get("error") or data.get("success") is False:
+                    continue
+                rows=data.get("openOrders",data.get("orders"))
+                if isinstance(rows,dict):
+                    rows=list(rows.values())
+                oid=_arc_match(o,rows)
+                if not _arc_owner(it,o):
+                    return
+                if not oid:
+                    if rows and not o.get("oid") and not o.get("matchNotice"):
+                        o["matchNotice"]=True
+                        S.note("err",f"{it['sym']} Arcus 有挂单但归属未确认，禁止猜测撤单")
+                    continue
+                if int(v.arc_spec[it["sym"]]["id"])!=o["wireMarket"]:
+                    return
+                o["oid"]=oid
+                if not await S.save_wal_async() or not _arc_owner(it,o) or str(o.get("oid"))!=oid:
+                    return
+                if time.monotonic()<_arc_retry_at or now_ms()-o.get("cancelRequestedAt",0)<3000:
+                    continue
+                o["cancelRequestedAt"]=now_ms()
+                S.note("err",f"{it['sym']} Arcus 未决挂单已定位，请求撤销并复核成交")
+                await asyncio.wait_for(v.cancel_arcus_order(it["sym"],o["wireMarket"],oid),1.5)
+                # A cancel acknowledgement or empty list is never fill evidence.
+            except Exception as e:
+                if _arc_owner(it,o):
+                    _guard_notice(it["sym"],"arcus","查撤待确认 "+type(e).__name__)
+    finally:
+        _arc_running.discard(key)
+
+async def _arc_late(req,fut,it,o):
+    try:
+        while not fut.done():
+            if not _arc_owner(it,o) or o.get("oid") or ARCUS_RPC_FUTS.get(req) is not fut:
+                return
+            await asyncio.wait((fut,),timeout=5.)
+        if fut.cancelled():
+            return
+        if req in ARCUS_RPC_FUTS and ARCUS_RPC_FUTS[req] is not fut:
+            return
+        data=fut.result()
+        if not _arc_owner(it,o) or int(data.get("status",200)) not in (200,202):
+            return
+        oid=str((data.get("result") or {}).get("orderId") or "")
+        if not oid or len(oid)>128 or not oid.isascii() or not oid.isalnum() or (o.get("oid") and str(o["oid"])!=oid):
+            return
+        o["oid"]=oid
+        if not await S.save_wal_async():
+            S.note("err",f"{it['sym']} Arcus 迟到回执写入失败，保留待核")
+            return
+        if _arc_owner(it,o):
+            _arc_track(_arc_watch(V,it,o))
+    except Exception as err:
+        if _arc_owner(it,o):
+            _guard_notice(it["sym"],"arcus","迟到回执待核 "+type(err).__name__)
+    finally:
+        if ARCUS_RPC_FUTS.get(req) is fut:
+            ARCUS_RPC_FUTS.pop(req,None)
+
+def _arc_retry(it):
+    if it and it.get("phase")=="recovery":
+        for o in it.get("opening",[]):
+            if not _arc_owner(it,o):
+                continue
+            if o.get("oid") and type(o.get("isBuy")) is bool:
+                market=V.arc_spec.get(it["sym"],{}).get("id")
+                if market is not None:
+                    o.setdefault("wireMarket",int(market))
+                    o.setdefault("wireSide","BUY" if o["isBuy"] else "SELL")
+            if (o.get("wireNs") or o.get("oid")) and o.get("wireMarket") is not None and o.get("wireSide"):
+                _arc_track(_arc_watch(V,it,o))
+
+def _arc_top(prev,bp,bs,ap,asz,t):
+    depth=prev.get("depthAt",prev.get("t",0))
+    valid=0<=t-depth<=150
+    tb=[(p,q) for p,q in prev["bids"] if p<bp][:11] if valid else []
+    ta=[(p,q) for p,q in prev["asks"] if p>ap][:11] if valid else []
+    return dict(bids=[(bp,bs)]+tb,asks=[(ap,asz)]+ta,t=t,depthAt=depth)
+
 
 ARCUS_RPC_SEQ = 1000
 ARCUS_RPC_FUTS = {}     # req_id -> asyncio.Future
@@ -1233,8 +1523,8 @@ class MultiClients:
             tracked.update(((sym, va), (sym, vb)))
             pa, pb = cached_pos(sym, va), cached_pos(sym, vb)
             expected = qty if p["dir"] == "L" else -qty
-            if p.get("closing") or (math.isclose(pa, expected, abs_tol=2e-3, rel_tol=1e-3)
-                                    and math.isclose(pb, -expected, abs_tol=2e-3, rel_tol=1e-3)):
+            if p.get("closing") or (math.isclose(pa, expected, abs_tol=1e-10, rel_tol=0)
+                                    and math.isclose(pb, -expected, abs_tol=1e-10, rel_tol=0)):
                 p.pop("reconcileRequired", None)
                 continue
             p["reconcileRequired"] = True
@@ -1332,9 +1622,7 @@ class MultiClients:
                         asset_base_url=EDGEX_ASSET_BASE,
                         account_id=EDGEX_ACCOUNT_ID,
                         trading_private_key=EDGEX_PRIVATE_KEY,
-                        api_key=EDGEX_API_KEY,
-                        api_passphrase=EDGEX_PASSPHRASE,
-                        api_secret=EDGEX_SECRET,
+                        api_passphrase=EDGEX_PASSPHRASE, **{"api_key": EDGEX_API_KEY, "api_secret": EDGEX_SECRET},
                     )
                     meta_res = await self.edgex.get_metadata()
                     clist = ((meta_res or {}).get("data") or {}).get("contractList") or []
@@ -1531,6 +1819,8 @@ class MultiClients:
         """Background pre-warming so first live signal fires in 0ms without leverage setup RTT."""
         if DRY_RUN:
             return
+        if S.mode != "live":
+            return
         await asyncio.sleep(2.5)
         cnt = 0
         for sym in SYM_ORDER:
@@ -1540,6 +1830,8 @@ class MultiClients:
                 if vid == "arcus":
                     continue
                 if self._lev_cache.get((sym, vid)) != active_leverage():
+                    if S.mode != "live":
+                        return
                     ok = await self.ensure_leverage(sym, vid, quiet=True)
                     if ok:
                         cnt += 1
@@ -1548,7 +1840,9 @@ class MultiClients:
             S.note("sys", f"后台杠杆预热完成：已缓存 {cnt} 个合约通道 ({active_leverage()}x)")
 
     def calc_qty(self, sym: str, va: str, vb: str, notional: float, mid_px: float):
-        decs = [3]
+        unit = _guard_pair_unit(self, sym, va, vb)
+        if not unit or not all(math.isfinite(x) and x > 0 for x in (notional, mid_px)):
+            return 0., math.inf, 0
         mins = [10.0 / max(mid_px, 1e-6)]
         for vid in (va, vb):
             if vid == "arcus":
@@ -1557,42 +1851,36 @@ class MultiClients:
             elif vid in ("xyz", "io"):
                 coin = SYM_MAP[sym][vid]
                 sp = self.hl_spec.get(coin) or {}
-                decs.append(int(sp.get("sz_dec", 3)))
                 mins.append(10.5 / max(mid_px, 1e-6))
             elif vid == "lt":
                 sp = self.lt_spec.get(sym) or {}
-                decs.append(int(sp.get("sz_dec", 3)))
                 mins.append(float(sp.get("min_base", 0.01)))
                 mins.append(float(sp.get("min_quote", 10.0)) / max(mid_px, 1e-6))
             elif vid == "aster":
                 sp = self.aster_spec.get(sym) or {}
-                decs.append(int(sp.get("sz_dec", 2)))
                 mins.append(float(sp.get("min_qty", 0.01)))
                 mins.append(float(sp.get("min_notional", 5.0)) / max(mid_px, 1e-6))
             elif vid == "edgex":
                 sp = self.edgex_spec.get(sym) or {}
-                decs.append(int(sp.get("sz_dec", 2)))
                 mins.append(float(sp.get("min_qty", 0.01)))
                 mins.append(10.0 / max(mid_px, 1e-6))
             elif vid == "bp":
                 sp = self.bp_spec.get(sym) or {}
-                decs.append(int(sp.get("sz_dec", 2)))
                 mins.append(float(sp.get("min_qty", 0.01)))
                 mins.append(5.0 / max(mid_px, 1e-6))
             elif vid == "ondo":
                 sp = self.ondo_spec.get(sym) or {}
-                decs.append(int(sp.get("sz_dec", 2)))
                 mins.append(float(sp.get("min_qty", 0.01)))
                 mins.append(10.0 / max(mid_px, 1e-6))
-        q_dec = min(max(0, min(decs)), 4)
-        step = 10.0 ** (-q_dec)
-        qty = math.floor((notional / mid_px) / step) * step
-        qty = round(qty, q_dec)
+        q_dec = max(0, -unit.as_tuple().exponent)
+        qty = _guard_choose_qty(Decimal(str(notional)), Decimal(str(mid_px)), unit)
         min_q = max(mins)
         return qty, min_q, q_dec
 
     async def refresh_one_book(self, sym: str, vid: str):
         s = self.session()
+        snap_start = now_ms()
+        snap_old = _guard_book_stamp(sym,vid)
         try:
             if vid == "arcus":
                 asym = SYM_MAP[sym]["arcus"]
@@ -1602,7 +1890,9 @@ class MultiClients:
                         bl = [(float(p), float(q)) for p, q in (d.get("bids") or [])[:12] if float(q) > 0]
                         al = [(float(p), float(q)) for p, q in (d.get("asks") or [])[:12] if float(q) > 0]
                         if bl and al and bl[0][0] <= al[0][0]:
-                            B.books[sym]["arcus"] = dict(bids=bl, asks=al, t=now_ms())
+                            if not _guard_snapshot(sym,vid,snap_start,snap_old):
+                                return
+                            B.books[sym]["arcus"] = dict(bids=bl, asks=al, t=snap_start)
             elif vid in ("xyz", "io"):
                 coin = SYM_MAP[sym][vid]
                 async with s.post(HL_INFO, json={"type": "l2Book", "coin": coin}) as r:
@@ -1612,7 +1902,9 @@ class MultiClients:
                         bl = [(float(x["px"]), float(x["sz"])) for x in b[:12]]
                         al = [(float(x["px"]), float(x["sz"])) for x in a[:12]]
                         if bl and al and bl[0][0] <= al[0][0]:
-                            B.books[sym][vid] = dict(bids=bl, asks=al, t=now_ms())
+                            if not _guard_snapshot(sym,vid,snap_start,snap_old):
+                                return
+                            B.books[sym][vid] = dict(bids=bl, asks=al, t=snap_start)
             elif vid == "lt":
                 mid = SYM_MAP[sym]["lt_id"]
                 async with s.get(f"{LT_API}/orderBookOrders", params={"market_id": mid, "limit": 15}) as r:
@@ -1623,7 +1915,10 @@ class MultiClients:
                         bl = {k: v for k, v in bl.items() if v > 0}
                         al = {k: v for k, v in al.items() if v > 0}
                         if bl and al and max(map(float, bl)) < min(map(float, al)):
-                            B.lt_b[sym], B.lt_a[sym], B.lt_t[sym] = bl, al, now_ms()
+                            if not _guard_snapshot(sym,vid,snap_start,snap_old):
+                                return
+                            B._lt_sorted.pop(sym,None)
+                            B.lt_b[sym], B.lt_a[sym], B.lt_t[sym] = bl, al, snap_start
             elif vid == "aster":
                 asym = SYM_MAP[sym]["aster"]
                 async with s.get(f"{ASTER_REST}/fapi/v1/depth", params={"symbol": asym, "limit": 10}) as r:
@@ -1632,7 +1927,9 @@ class MultiClients:
                         bl = sorted(((float(p), float(q)) for p, q in (d.get("bids") or [])[:12] if float(q) > 0), key=lambda x: x[0], reverse=True)
                         al = sorted(((float(p), float(q)) for p, q in (d.get("asks") or [])[:12] if float(q) > 0), key=lambda x: x[0])
                         if bl and al and bl[0][0] <= al[0][0]:
-                            B.books[sym]["aster"] = dict(bids=bl, asks=al, t=now_ms())
+                            if not _guard_snapshot(sym,vid,snap_start,snap_old):
+                                return
+                            B.books[sym]["aster"] = dict(bids=bl, asks=al, t=snap_start)
             elif vid == "edgex" and self.edgex is not None:
                 sp = self.edgex_spec.get(sym)
                 if sp:
@@ -1643,7 +1940,9 @@ class MultiClients:
                     bl = sorted(((float(x["price"]), float(x["size"])) for x in (bk.get("bids") or [])[:12] if float(x.get("size") or 0) > 0), key=lambda x: x[0], reverse=True)
                     al = sorted(((float(x["price"]), float(x["size"])) for x in (bk.get("asks") or [])[:12] if float(x.get("size") or 0) > 0), key=lambda x: x[0])
                     if bl and al and bl[0][0] <= al[0][0]:
-                        B.books[sym]["edgex"] = dict(bids=bl, asks=al, t=now_ms())
+                        if not _guard_snapshot(sym,vid,snap_start,snap_old):
+                            return
+                        B.books[sym]["edgex"] = dict(bids=bl, asks=al, t=snap_start)
                         B.ws_conn["edgex"] = True
                         B.ws_msg_t["edgex"] = now_ms()
             elif vid == "bp" and sym in self.bp_spec:
@@ -1654,7 +1953,9 @@ class MultiClients:
                         bl = sorted(((float(p), float(q)) for p, q in (d.get("bids") or []) if float(q) > 0), key=lambda x: x[0], reverse=True)[:12]
                         al = sorted(((float(p), float(q)) for p, q in (d.get("asks") or []) if float(q) > 0), key=lambda x: x[0])[:12]
                         if bl and al and bl[0][0] <= al[0][0]:
-                            B.books[sym]["bp"] = dict(bids=bl, asks=al, t=now_ms())
+                            if not _guard_snapshot(sym,vid,snap_start,snap_old):
+                                return
+                            B.books[sym]["bp"] = dict(bids=bl, asks=al, t=snap_start)
                             B.ws_conn["bp"] = True
                             B.ws_msg_t["bp"] = now_ms()
             elif vid == "ondo" and sym in self.ondo_spec:
@@ -1665,7 +1966,9 @@ class MultiClients:
                         bl = sorted(((float(p), float(q)) for p, q in (d.get("bids") or []) if float(q) > 0), key=lambda x: x[0], reverse=True)[:12]
                         al = sorted(((float(p), float(q)) for p, q in (d.get("asks") or []) if float(q) > 0), key=lambda x: x[0])[:12]
                         if bl and al and bl[0][0] <= al[0][0]:
-                            B.books[sym]["ondo"] = dict(bids=bl, asks=al, t=now_ms())
+                            if not _guard_snapshot(sym,vid,snap_start,snap_old):
+                                return
+                            B.books[sym]["ondo"] = dict(bids=bl, asks=al, t=snap_start)
                             B.ws_conn["ondo"] = True
                             B.ws_msg_t["ondo"] = now_ms()
         except Exception as e:
@@ -1830,50 +2133,16 @@ class MultiClients:
         return eq, avail, pos_map
 
     def _aster_nonce(self) -> str:
-        now_s = int(time.time())
-        if now_s == self._aster_last_s:
-            self._aster_nonce_i += 1
-        else:
-            self._aster_last_s = now_s
-            self._aster_nonce_i = 0
-        return str(now_s * 1_000_000 + self._aster_nonce_i)
+        return _fast.nonce()
 
     def _aster_sign(self, params: dict) -> str:
-        from eth_account import Account
-        try:
-            from eth_account.messages import encode_typed_data as _enc_td
-            use_new = True
-        except ImportError:
-            from eth_account.messages import encode_structured_data as _enc_td
-            use_new = False
         d = {k: str(v) for k, v in (params or {}).items() if v is not None}
         d["signer"] = self.aster_signer
         d["nonce"] = self._aster_nonce()
         qs = urllib.parse.urlencode(d)
-        td = {
-            "types": {
-                "EIP712Domain": [
-                    {"name": "name", "type": "string"},
-                    {"name": "version", "type": "string"},
-                    {"name": "chainId", "type": "uint256"},
-                    {"name": "verifyingContract", "type": "address"},
-                ],
-                "Message": [{"name": "msg", "type": "string"}],
-            },
-            "primaryType": "Message",
-            "domain": {
-                "name": "AsterSignTransaction",
-                "version": "1",
-                "chainId": 1666,
-                "verifyingContract": "0x0000000000000000000000000000000000000000",
-            },
-            "message": {"msg": qs},
-        }
-        msg = _enc_td(full_message=td) if use_new else _enc_td(td)
-        sig = Account.sign_message(msg, private_key=ASTER_PRIV).signature.hex()
-        if not sig.startswith("0x"):
-            sig = "0x" + sig
-        return qs + "&signature=" + sig
+        if getattr(self,"_native_signer",None) is None:
+            self._native_signer=_fast.signer(ASTER_PRIV)
+        return _fast.sign(self._native_signer,qs)
 
     async def _aster_req(self, method: str, path: str, params: dict | None = None):
         s = self.session()
@@ -1945,13 +2214,20 @@ class MultiClients:
         if av is None:
             av = finite((da.get("account") or {}).get("availableBalance") or da.get("availableBalance")) or eq
         pos_map = {}
-        plist = ((res_p or {}).get("data") or {}).get("positionList") or []
+        if not isinstance(res_p,dict) or res_p.get("code")!="SUCCESS" or not isinstance(res_p.get("data"),dict):
+            raise ValueError("EdgeX 持仓查询失败")
+        plist=res_p["data"].get("positionList")
+        if not isinstance(plist,list) or any(not isinstance(p,dict) or p.get("contractId") in (None,"") for p in plist):
+            raise ValueError("EdgeX 持仓列表无效")
         for row in plist:
             cid = str(row.get("contractId") or "")
             sym = self.edgex_cid_to_sym.get(cid)
             if not sym:
                 continue
-            sz = finite(row.get("openSize") or row.get("size") or row.get("positionSize")) or 0.0
+            size=next((row.get(k) for k in ("openSize","size","positionSize") if row.get(k) is not None),None)
+            sz=finite(size)
+            if sz is None or isinstance(size,bool):raise ValueError("EdgeX 持仓量无效")
+            if sz and sym in pos_map:raise ValueError("EdgeX 存在多条非零仓位")
             if abs(sz) < 1e-9:
                 continue
             side_s = str(row.get("side") or "").upper()
@@ -2037,12 +2313,16 @@ class MultiClients:
         if av is None:
             av = eq
         pos_map = {}
-        for row in (plist if (c_pos == 200 and isinstance(plist, list)) else []):
+        if c_pos!=200 or not isinstance(plist,list) or any(not isinstance(p,dict) or not p.get("symbol") for p in plist):
+            raise ValueError("Backpack 持仓查询失败或列表无效")
+        for row in plist:
             msym = str(row.get("symbol") or "")
             sym = self.bp_sym_to_base.get(msym)
             if not sym:
                 continue
-            sz = finite(row.get("netQuantity")) or 0.0
+            sz=finite(row.get("netQuantity"))
+            if sz is None or isinstance(row.get("netQuantity"),bool):raise ValueError("Backpack 持仓量无效")
+            if sz and sym in pos_map:raise ValueError("Backpack 存在多条非零仓位")
             if abs(sz) < 1e-9:
                 continue
             pos_map[sym] = dict(
@@ -2109,16 +2389,20 @@ class MultiClients:
         if av is None:
             av = eq
         pos_map = {}
-        plist = (pos_resp.get("result") or []) if (c_pos == 200 and isinstance(pos_resp, dict) and pos_resp.get("success")) else []
+        plist = _guard_ondo_positions(c_pos, pos_resp)
         for row in plist:
             msym = str(row.get("market") or "")
+            if not msym:raise ValueError("Ondo 持仓缺少合约")
             sym = self.ondo_mkt_to_base.get(msym)
             if not sym:
                 continue
             direction = str(row.get("direction") or "").lower()
-            if direction == "neutral":
-                continue
-            sz = finite(row.get("netQuantity")) or 0.0
+            sz = finite(row.get("netQuantity"))
+            if isinstance(row.get("netQuantity"),bool) or (direction=="neutral" and sz!=0):
+                raise ValueError("Ondo 方向与数量冲突")
+            if sz and sym in pos_map:raise ValueError("Ondo 存在多条非零仓位")
+            if sz is None:
+                raise ValueError("Ondo position quantity missing")
             if abs(sz) < 1e-9:
                 continue
             if direction == "short" and sz > 0:
@@ -2161,43 +2445,50 @@ class MultiClients:
 
     async def _arcus_send_ws_or_rest(self, body: dict, sig: str, ts: int, req_type: str = "placeOrder", rest_path: str = "/v1/placeOrder"):
         global ARCUS_RPC_SEQ
+        link=None
+        if req_type=="placeOrder" and not body.get("reduceOnly"):
+            if body.get("timeInForce")!="IOC":
+                return False,"non IOC opening blocked","local"
+            link=_arc_link(self,body,ts)
+            if link:
+                _arc_track(_arc_watch(self,*link))
         ws = self.arcus_ws
         if ws is not None and not ws.closed:
             ARCUS_RPC_SEQ += 1
             req_id = ARCUS_RPC_SEQ
             fut = asyncio.get_running_loop().create_future()
             ARCUS_RPC_FUTS[req_id] = fut
-            ws_sent = False
+            retain=False
             try:
-                await ws.send_json({
+                await asyncio.wait_for(ws.send_json({
                     "type": "post",
                     "id": req_id,
                     "request": {
                         "type": req_type,
-                        "payload": body,
-                        "apiKey": self.arcus_pub,
+                        "payload": body, "apiKey": self.arcus_pub,
                         "timestamp": str(ts),
                         "signature": sig,
                     },
-                })
-                ws_sent = True
-                msg = await asyncio.wait_for(fut, timeout=2.5)
+                },dumps=_fast.encode_ws),timeout=.5 if link else 2.5)
+                msg = await asyncio.wait_for(asyncio.shield(fut),timeout=1.25 if link else 2.5)
                 st_code = int(msg.get("status") or 200)
                 if st_code in (200, 202) and isinstance(msg.get("result"), dict):
                     return True, msg["result"], "WS"
                 err_detail = msg.get("error") or msg.get("result") or msg
                 return False, str(err_detail)[:220], "WS"
             except Exception as e:
-                if ws_sent:
-                    log.warning("Arcus WS %s sent but wait failed (skip REST replay): %s", req_type, e)
-                    return False, f"WS timeout/err: {e}", "WS"
-                log.warning("Arcus WS %s send failed before transmit, fallback REST: %s", req_type, e)
+                if link:
+                    retain=True
+                    _arc_track(_arc_late(req_id,fut,*link))
+                log.warning("Arcus %s WS uncertain: %s, no replay",req_type,type(e).__name__)
+                return False,"WS unconfirmed","WS"
             finally:
-                ARCUS_RPC_FUTS.pop(req_id, None)
+                if not retain:
+                    ARCUS_RPC_FUTS.pop(req_id,None)
 
         s = self.session()
         async with s.post(
-            f"{ARCUS_REST}{rest_path}",
+            f"{ARCUS_REST}{rest_path}",allow_redirects=False,timeout=1.5 if link else 5.,
             headers={"Content-Type": "application/json", "X-API-Key": self.arcus_pub, "X-Timestamp": str(ts), "X-Signature": sig},
             json=body,
         ) as r:
@@ -2230,6 +2521,27 @@ class MultiClients:
             S.note("err", f"[双轨制] Arcus {sym} ALO 撤单({via})异常: {resp}")
         return ok
 
+    def _ondo_evidence(self,sym,order,res):
+        from decimal import Decimal,InvalidOperation
+        try:
+            oid=str(order.get("oid") or "")
+            if not oid or not isinstance(res,dict) or str(res.get("orderId") or "")!=oid:return None
+            if res.get("market")!=self.ondo_spec[sym]["market"]:return None
+            if type(order.get("isBuy")) is not bool or res.get("side")!=("buy" if order["isBuy"] else "sell"):return None
+            req=Decimal(str(order["requestedQty"]))
+            q=Decimal(str(res["filledSize"]))
+            size=Decimal(str(res["size"]))
+            if not all(x.is_finite() for x in (req,q,size)) or not (size==req>0 and 0<=q<=req):return None
+            status=str(res.get("status","")).lower()
+            if status in ("fullyfilled","filled"):
+                if q!=req:return None
+            elif status not in ("canceled","cancelled","expired"):return None
+            cost=Decimal(str(res.get("filledCost",0)))
+            if not cost.is_finite() or (q>0 and cost<=0) or (q==0 and cost!=0):return None
+            if not all(finite(float(n)) is not None and float(n)>0 for n in ([req,q,cost/q] if q else [req])):return None
+            return fill_receipt(float(req),float(q),float(cost/q) if q else None,True,oid=oid)
+        except (KeyError,ValueError,TypeError,ArithmeticError):return None
+
     async def close_order_status(self, sym, vid, order):
         """Read one submitted order. A missing or failed query never confirms zero."""
         requested = finite(order.get("requestedQty"))
@@ -2248,7 +2560,10 @@ class MultiClients:
                            client_order_indexes=str(client_id), account_index=LT_ACCT, _request_timeout=2.0)
                 if result.code != 200:
                     return None
-                for row in result.orders:
+                matches=[row for row in result.orders if row.client_order_index==int(client_id)]
+                if len(matches)!=1:return None
+                for row in matches:
+                    if oid and str(row.order_index)!=oid:return None
                     if (row.client_order_index != int(client_id) or row.market_index != self.lt_spec[sym]["id"]
                             or row.owner_account_index != LT_ACCT or row.is_ask == order["isBuy"]
                             or finite(row.initial_base_amount) != requested):
@@ -2261,6 +2576,12 @@ class MultiClients:
                 return None
             if not oid:
                 return None
+            if vid=="ondo":
+                import re
+                if not re.fullmatch("[A-Za-z0-9_-]{1,128}",oid):return None
+                code,d=await self._ondo_req("GET","/v1/perps/orders/"+oid)
+                if code!=200 or not isinstance(d,dict) or d.get("success") is not True:return None
+                return self._ondo_evidence(sym,order,d.get("result"))
             if vid == "aster":
                 code, data = await self._aster_req("GET", "/fapi/v3/order",
                                 {"symbol": self.aster_spec[sym]["symbol"], "orderId": oid})
@@ -2268,7 +2589,21 @@ class MultiClients:
                         or data.get("symbol") != self.aster_spec[sym]["symbol"]
                         or data.get("side") != ("BUY" if order["isBuy"] else "SELL")):
                     return None
+                if "origQty" in data and finite(data["origQty"])!=requested:return None
                 return aster_receipt(data, requested, oid)
+            if vid in ("edgex","bp"):
+                if vid=="edgex":
+                    sp=self.edgex_spec[sym]
+                    res=await self.edgex.order.get_orders_by_id([oid])
+                    rows=res.get("data") if res.get("code")=="SUCCESS" else None
+                else:
+                    sp=self.bp_spec[sym]
+                    status,rows=await self._bp_req("GET","/wapi/v1/history/orders","orderHistoryQueryAll",
+                                                {"orderId":oid,"symbol":sp["symbol"]})
+                    if status!=200:return None
+                if isinstance(rows,list) and len(rows)==1:
+                    return _fast.evidence(vid,rows[0],oid,sp,order["isBuy"],requested,finite,fill_receipt)
+                return None
             if vid != "arcus":
                 return None
             slot = ARCUS_ORD_EVENTS.get(oid) or {}
@@ -2277,7 +2612,7 @@ class MultiClients:
                 return known
             try:
                 async with self.session().get(f"{ARCUS_REST}/v1/fills", params={
-                        "address": ARCUS_ADDR, "accountIndex": ARCUS_AI, "limit": 8}) as response:
+                        "address": ARCUS_ADDR, "accountIndex": ARCUS_AI, "limit": 100}) as response:
                     if response.status != 200:
                         return known
                     rows = (await response.json()).get("fills") or []
@@ -2290,7 +2625,9 @@ class MultiClients:
                 if row.get("marketId") is not None and str(row["marketId"]) != str(self.arc_spec[sym]["id"]):
                     continue
                 fill_id = row.get("fillId") or row.get("tradeId") or row.get("id")
-                if fill_id is not None and fill_id in seen:
+                if fill_id is None or row.get("side")!=("BUY" if order["isBuy"] else "SELL") or row.get("marketId") is None:
+                    return known
+                if fill_id in seen:
                     continue
                 seen.add(fill_id)
                 qty, price = finite(row.get("size", row.get("quantity"))), finite(row.get("price"))
@@ -2335,7 +2672,8 @@ class MultiClients:
                     if q > 0 and px > 0:
                         tot_q += q
                         tot_not += q * px
-                    fee = finite(t.get("commission")) or 0.0
+                    fee = finite(t.get("commission"))
+                    if fee is None:return None
                     tot_fee += abs(fee)
                     rpnl = finite(t.get("realizedPnl")) or 0.0
                     tot_rpnl += rpnl
@@ -2364,6 +2702,7 @@ class MultiClients:
                         tot_q += q
                         tot_not += q * px
                     fee = finite(row.get("fee", row.get("feeAmount", row.get("commission"))))
+                    if fee is None:return None
                     if fee is not None:
                         tot_fee += abs(fee)
                 if tot_q <= 0:
@@ -2385,7 +2724,7 @@ class MultiClients:
                     filled = finite(row.filled_base_amount) or 0.0
                     quote = finite(row.filled_quote_amount) or 0.0
                     if filled > 0 and quote > 0:
-                        return dict(source="exchange_api", filled=filled, avgPx=quote / filled, feeUsd=0.0)
+                        return dict(source="exchange_api", filled=filled, avgPx=quote / filled, feeUsd=finite(getattr(row,"fee_usd",None)))
             if vid == "edgex" and oid and self.edgex is not None:
                 from edgex_sdk.order.types import OrderFillTransactionParams
                 res = await self.edgex.get_order_fill_transactions(OrderFillTransactionParams(filter_order_id_list=[oid]))
@@ -2397,7 +2736,8 @@ class MultiClients:
                     if q > 0 and px > 0:
                         tot_q += q
                         tot_not += q * px
-                    fee = finite(row.get("fillFee")) or 0.0
+                    fee = finite(row.get("fillFee"))
+                    if fee is None:return None
                     tot_fee += abs(fee)
                 if tot_q > 0:
                     return dict(source="exchange_api", filled=tot_q, avgPx=tot_not / tot_q, feeUsd=round(tot_fee, 8))
@@ -2412,6 +2752,7 @@ class MultiClients:
                         if q > 0 and px > 0:
                             tot_q += q
                             tot_not += q * px
+                        if finite(row.get("fee")) is None:return None
                         tot_fee += abs(finite(row.get("fee")) or 0.0)
                     if tot_q > 0:
                         return dict(source="exchange_api", filled=tot_q, avgPx=tot_not / tot_q, feeUsd=round(tot_fee, 8))
@@ -2425,6 +2766,7 @@ class MultiClients:
                     if q > 0 and px > 0:
                         tot_q += q
                         tot_not += q * px
+                    if finite(row.get("fee")) is None:return None
                     tot_fee += abs(finite(row.get("fee")) or 0.0) - abs(finite(row.get("feeRebate")) or 0.0)
                 if tot_q > 0:
                     return dict(source="exchange_api", filled=tot_q, avgPx=tot_not / tot_q, feeUsd=round(max(0.0, tot_fee), 8))
@@ -2521,10 +2863,14 @@ class MultiClients:
             return 0.0
         return 0.0
 
-    async def order_arcus_alo(self, sym: str, qty: float, is_buy: bool, leg2: str, dir_: str, va: str, vb: str, ob: float, pre_pos: float, entry_med: float = 0.0, ref_leg2: float | None = None, wait_sec_override: float | None = None, require_dual_track: bool = False, reduce_only: bool = False, target_px_override: float | None = None):
+    async def order_arcus_alo(self, sym: str, qty: float, is_buy: bool, leg2: str, dir_: str, va: str, vb: str, ob: float, pre_pos: float, entry_med: float = 0.0, ref_leg2: float | None = None, wait_sec_override: float | None = None, require_dual_track: bool = False, reduce_only: bool = False, target_px_override: float | None = None, guard_limit=None):
+        if not reduce_only and getattr(S,"loss",{}).get("triggered"):
+            return fill_receipt(qty,0.,None,True,notSent=True,reason="账户风控锁定")
         """Post-Only (ALO) Passive Maker on Arcus: 0ms speed-bump bypass + 0% Maker fee.
         Supports both opening traps (`target_px_override`) and zero-fee `reduce_only` exits.
         Monitors WS orders push + event-driven BOOK_WAKE; cancels on hedge-leg/Aster jump."""
+        if not reduce_only and not _guard_fits_order(qty, _guard_qty_unit(self,sym,'arcus')):
+            return fill_receipt(qty,0.,None,True,notSent=True,reason="invalid order quantity")
         t0 = time.perf_counter()
         sp = self.arc_spec.get(sym) or dict(id=SYM_MAP[sym]["arcus_id"], tick="0.01", step="0.0000001")
         mid = int(sp["id"])
@@ -2551,6 +2897,8 @@ class MultiClients:
         px_str, px_ticks = quantize_dec(raw_px, sp["tick"], up=not is_buy)
         px_f = float(px_str)
         qty_str, qty_steps = quantize_dec(abs(qty), sp["step"], up=False)
+        if not reduce_only:
+            qty_str = _guard_qty_text(qty_str)
         sz = float(qty_str)
         side = "BUY" if is_buy else "SELL"
         tag = "[v5·0%平仓]" if reduce_only else ("[v5·0%埋伏]" if target_px_override else "[双轨制]")
@@ -2586,7 +2934,7 @@ class MultiClients:
         # Capture Aster leader reference price for 3rd-venue anti-sniper protection
         ast_b0, ast_a0, _ = B.top(sym, "aster")
         ref_leader = (ast_a0 if (not is_buy) else ast_b0) if (ast_b0 and ast_a0 and leg2 != "aster") else None
-        ok_send, resp, via = await self._arcus_send_ws_or_rest(body, sig, ts)
+        ok_send, resp, via = await _fast.wait("arcus.submit",self._arcus_send_ws_or_rest(body, sig, ts))
         post_ms = (time.perf_counter() - t0) * 1000.0
         if not ok_send:
             rl = str(resp).lower()
@@ -2594,7 +2942,7 @@ class MultiClients:
             if is_po_miss:
                 S.note("sys", f"[双轨制] Arcus {sym} ALO ({via}) 未挂入 ({post_ms:.0f}ms): {str(resp)[:140]}")
             else:
-                S.note("err", f"[双轨制] Arcus {sym} ALO ({via}) 拒单: {resp}")
+                S.note("err", f"[双轨制] Arcus {sym} ALO ({via}) 提交未确认")
             return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=is_po_miss, raw=str(resp), reason=str(resp)[:120], uncertain=not is_po_miss, terminal=is_po_miss, quantityConfirmed=is_po_miss, via="ALO")
 
         oid = str(resp.get("orderId") or "")
@@ -2618,6 +2966,9 @@ class MultiClients:
         try:
             while time.perf_counter() < deadline:
                 if S.mode != "live" or ((not reduce_only) and require_dual_track and float(S.cfg.get("dualTrack", 0.0)) < 0.5):
+                    break
+                if not reduce_only and guard_limit is not None and not _guard_resting(
+                        sym, leg2, not is_buy, guard_limit, qty):
                     break
                 stale_why = alo_quote_stale(
                     sym, "arcus", px_f, is_buy, leg2, dir_, va, vb, ob, entry_med, ref_leg2,
@@ -2675,6 +3026,8 @@ class MultiClients:
         return dict(receipt, via="ALO")
 
     async def order_arcus(self, sym: str, qty: float, is_buy: bool, ref_px: float, slip_bp: float, reduce_only: bool, pre_pos: float | None = None):
+        if not reduce_only and not _guard_fits_order(qty, _guard_qty_unit(self,sym,'arcus')):
+            return fill_receipt(qty,0.,None,True,notSent=True,reason="invalid order quantity")
         t0 = time.perf_counter()
         sp = self.arc_spec.get(sym) or dict(id=SYM_MAP[sym]["arcus_id"], tick="0.01", step="0.0000001")
         mid = int(sp["id"])
@@ -2694,6 +3047,8 @@ class MultiClients:
 
         px_str, px_ticks = quantize_dec(worst, sp["tick"], up=is_buy if reduce_only else not is_buy)
         qty_str, qty_steps = quantize_dec(abs(qty), sp["step"], up=False)
+        if not reduce_only:
+            qty_str = _guard_qty_text(qty_str)
         side = "BUY" if is_buy else "SELL"
         S.note("order", f"Arcus {sym} {'买' if is_buy else '卖'} {qty_str} IOC 限价 {px_str}" + (" 只减仓" if reduce_only else ""))
         if DRY_RUN:
@@ -2727,12 +3082,13 @@ class MultiClients:
         if reduce_only:
             body["reduceOnly"] = True
 
-        ok_send, resp, via = await self._arcus_send_ws_or_rest(body, sig, ts)
+        ok_send, resp, via = await _fast.wait("arcus.submit",self._arcus_send_ws_or_rest(body, sig, ts))
         if not ok_send:
-            S.note("err", f"Arcus {sym} ({via}) 拒单: {resp}")
+            S.note("err", f"Arcus {sym} ({via}) 提交未确认，核对挂单与成交")
             return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, raw=str(resp), uncertain=True)
 
         oid = str(resp.get("orderId") or "")
+        await _audit_keep_oid(sym,is_buy,qty,reduce_only,oid)
         requested = float(qty_str)
         receipt = arcus_receipt(resp, requested, oid)
         if oid and not receipt["terminal"] and str(resp.get("status") or "").upper() not in ("EXPIRED", "REJECTED", "CANCELED"):
@@ -2752,6 +3108,8 @@ class MultiClients:
         return receipt
 
     async def order_hl(self, sym: str, vid: str, qty: float, is_buy: bool, ref_px: float, slip_bp: float, reduce_only: bool):
+        if not reduce_only and not _guard_fits_order(qty, _guard_qty_unit(self,sym,vid)):
+            return fill_receipt(qty,0.,None,True,notSent=True,reason="invalid order quantity")
         t0 = time.perf_counter()
         coin = SYM_MAP[sym][vid]
         sp = self.hl_spec.get(coin) or dict(sz_dec=3)
@@ -2783,6 +3141,8 @@ class MultiClients:
     async def order_hl_alo(self, sym: str, vid: str, qty: float, is_buy: bool, leg2: str, dir_: str, va: str, vb: str, ob: float, pre_pos: float, entry_med: float = 0.0, ref_leg2: float | None = None, wait_sec_override: float | None = None, allow_fallback_ioc: bool = True, require_dual_track: bool = False):
         """Post-Only (Alo) Maker Leg-1 on Hyperliquid: 0ms speed-bump bypass + 0% Maker fee.
         Monitors resting order with 20ms event-driven BOOK_WAKE stale-quote guard (median-adjusted + hedge-leg jump) to prevent toxic fills."""
+        if not _guard_fits_order(qty, _guard_qty_unit(self,sym,vid)):
+            return fill_receipt(qty,0.,None,True,notSent=True,reason="invalid order quantity")
         t0 = time.perf_counter()
         coin = SYM_MAP[sym][vid]
         sp = self.hl_spec.get(coin) or dict(sz_dec=3)
@@ -2944,6 +3304,8 @@ class MultiClients:
         return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=True, oid=oid, via="ALO")
 
     async def order_lt(self, sym: str, qty: float, is_buy: bool, ref_px: float, slip_bp: float, reduce_only: bool, pre_pos: float | None = None, *, client_order_id=None):
+        if not reduce_only and not _guard_fits_order(qty, _guard_qty_unit(self,sym,'lt')):
+            return fill_receipt(qty,0.,None,True,notSent=True,reason="invalid order quantity")
         t0 = time.perf_counter()
         sp = self.lt_spec.get(sym) or dict(id=SYM_MAP[sym]["lt_id"], sz_dec=3, px_dec=2)
         mid = int(sp["id"])
@@ -2976,7 +3338,7 @@ class MultiClients:
                                            order_expiry=self.lt.DEFAULT_IOC_EXPIRY, **common)
         receipt = fill_receipt(sz_real, None, None, False, clientOrderId=coi)
         try:
-            _, resp, err = await asyncio.wait_for(request, 8.0)
+            _, resp, err = await _fast.wait("lt.submit",asyncio.wait_for(request, 8.0))
         except Exception as exc:
             S.note("err", f"Lighter {sym} 下单回报待核对 ({type(exc).__name__})")
             return receipt
@@ -2998,6 +3360,8 @@ class MultiClients:
         return receipt
 
     async def order_aster(self, sym: str, qty: float, is_buy: bool, ref_px: float, slip_bp: float, reduce_only: bool, pre_pos: float | None = None):
+        if not reduce_only and not _guard_fits_order(qty, _guard_qty_unit(self,sym,'aster')):
+            return fill_receipt(qty,0.,None,True,notSent=True,reason="invalid order quantity")
         t0 = time.perf_counter()
         sp = self.aster_spec.get(sym) or dict(symbol=SYM_MAP[sym]["aster"], tick="0.01", step="0.01")
         asym = sp["symbol"]
@@ -3020,6 +3384,8 @@ class MultiClients:
                 worst = max(worst, float(slot["lo"]) + tick_f)
         px_str, _ = quantize_dec(worst, sp["tick"], up=is_buy if reduce_only else not is_buy)
         qty_str, _ = quantize_dec(abs(qty), sp["step"], up=False)
+        if not reduce_only:
+            qty_str = _guard_qty_text(qty_str)
         sz = float(qty_str)
         side = "BUY" if is_buy else "SELL"
         S.note("order", f"Aster {sym} {'买' if is_buy else '卖'} {qty_str} IOC 限价 {px_str}" + (" 只减仓" if reduce_only else ""))
@@ -3040,7 +3406,7 @@ class MultiClients:
         elif reduce_only:
             params["reduceOnly"] = "true"
 
-        st_c, resp = await self._aster_req("POST", "/fapi/v3/order", params)
+        st_c, resp = await _fast.wait("aster.submit",self._aster_req("POST", "/fapi/v3/order", params))
         # Instant 1-shot clamp & retry if Aster off-hours price band (-4217/-4218) rejected a wide limit
         if st_c == 400:
             bkind, bval = record_aster_bound(sym, resp)
@@ -3054,7 +3420,7 @@ class MultiClients:
                     if px_retry != px_str:
                         params["price"] = px_retry
                         S.note("sys", f"Aster {sym} 触发盘后价格笼子({bval})，自动钳位至 {px_retry} 秒重试")
-                        st_c, resp = await self._aster_req("POST", "/fapi/v3/order", params)
+                        st_c, resp = await _fast.wait("aster.submit",self._aster_req("POST", "/fapi/v3/order", params))
         el_ms = (time.perf_counter() - t0) * 1000.0
         if st_c != 200 or not isinstance(resp, dict):
             record_aster_bound(sym, resp)
@@ -3070,9 +3436,13 @@ class MultiClients:
         S.note("fill", f"Aster {sym} {el_ms:.0f}ms qty={receipt['filled']:g} 终态={receipt['terminal']}")
         return receipt
 
-    async def order_aster_alo(self, sym: str, qty: float, is_buy: bool, leg2: str, dir_: str, va: str, vb: str, ob: float, pre_pos: float, entry_med: float = 0.0, ref_leg2: float | None = None, wait_sec_override: float | None = None, require_dual_track: bool = False, reduce_only: bool = False, target_px_override: float | None = None):
+    async def order_aster_alo(self, sym: str, qty: float, is_buy: bool, leg2: str, dir_: str, va: str, vb: str, ob: float, pre_pos: float, entry_med: float = 0.0, ref_leg2: float | None = None, wait_sec_override: float | None = None, require_dual_track: bool = False, reduce_only: bool = False, target_px_override: float | None = None, guard_limit=None):
+        if not reduce_only and getattr(S,"loss",{}).get("triggered"):
+            return fill_receipt(qty,0.,None,True,notSent=True,reason="账户风控锁定")
         """Dual-Track Passive Post-Only Maker (GTX, 0% fee) on ultra-fast Aster (~27ms post/cancel)
         supporting both opening traps (`target_px_override`) and zero-fee `reduce_only` exits."""
+        if not reduce_only and not _guard_fits_order(qty, _guard_qty_unit(self,sym,'aster')):
+            return fill_receipt(qty,0.,None,True,notSent=True,reason="invalid order quantity")
         t0 = time.perf_counter()
         sp = self.aster_spec.get(sym) or dict(symbol=SYM_MAP[sym]["aster"], tick="0.01", step="0.01")
         asym = sp["symbol"]
@@ -3088,6 +3458,8 @@ class MultiClients:
         px_str, _ = quantize_dec(raw_px, sp["tick"], up=not is_buy)
         px_f = float(px_str)
         qty_str, _ = quantize_dec(abs(qty), sp["step"], up=False)
+        if not reduce_only:
+            qty_str = _guard_qty_text(qty_str)
         sz = float(qty_str)
         side = "BUY" if is_buy else "SELL"
         tag = "[v5·0%平仓]" if reduce_only else ("[v5·0%埋伏]" if target_px_override else "[双轨制]")
@@ -3112,7 +3484,7 @@ class MultiClients:
         arc_b0, arc_a0, _ = B.top(sym, "arcus")
         ref_leader = (arc_a0 if (not is_buy) else arc_b0) if (arc_b0 and arc_a0 and leg2 != "arcus") else None
 
-        st_c, resp = await self._aster_req("POST", "/fapi/v3/order", params)
+        st_c, resp = await _fast.wait("aster.submit",self._aster_req("POST", "/fapi/v3/order", params))
         post_ms = (time.perf_counter() - t0) * 1000.0
         if st_c != 200 or not isinstance(resp, dict):
             rl = str(resp).lower()
@@ -3142,6 +3514,9 @@ class MultiClients:
         try:
             while time.perf_counter() < deadline:
                 if S.mode != "live" or ((not reduce_only) and require_dual_track and float(S.cfg.get("dualTrack", 0.0)) < 0.5):
+                    break
+                if not reduce_only and guard_limit is not None and not _guard_resting(
+                        sym, leg2, not is_buy, guard_limit, qty):
                     break
                 stale_why = alo_quote_stale(
                     sym, "aster", px_f, is_buy, leg2, dir_, va, vb, ob, entry_med, ref_leg2,
@@ -3175,7 +3550,7 @@ class MultiClients:
         if not receipt["terminal"]:
             for attempt in range(3):
                 try:
-                    code, data = await self._aster_req("DELETE", "/fapi/v3/order", {"symbol": asym, "orderId": oid})
+                    code, data = await _fast.wait("aster.cancel",self._aster_req("DELETE", "/fapi/v3/order", {"symbol": asym, "orderId": oid}))
                     if code == 200 and isinstance(data, dict) and str(data.get("orderId")) == oid:
                         receipt = merge_order_receipt(receipt, aster_receipt(data, sz, oid))
                 except Exception:
@@ -3191,6 +3566,8 @@ class MultiClients:
         return dict(receipt, via="ALO")
 
     async def order_edgex(self, sym: str, qty: float, is_buy: bool, ref_px: float, slip_bp: float, reduce_only: bool, pre_pos: float | None = None):
+        if not reduce_only and not _guard_fits_order(qty, _guard_qty_unit(self,sym,'edgex')):
+            return fill_receipt(qty,0.,None,True,notSent=True,reason="invalid order quantity")
         t0 = time.perf_counter()
         if self.edgex is None or sym not in self.edgex_spec:
             return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason="EdgeX未就绪或无规格", terminal=True)
@@ -3201,52 +3578,54 @@ class MultiClients:
             worst = worst * (1.0 + slip_bp / 1e4) if is_buy else worst * (1.0 - slip_bp / 1e4)
         px_str, _ = quantize_dec(worst, sp["tick"], up=is_buy if reduce_only else not is_buy)
         qty_str, _ = quantize_dec(abs(qty), sp["step"], up=False)
+        if not reduce_only:
+            qty_str = _guard_qty_text(qty_str)
         sz = float(qty_str)
         S.note("order", f"EdgeX {sym} {'买' if is_buy else '卖'} {qty_str} IOC 限价 {px_str}" + (" 只减仓" if reduce_only else ""))
         if DRY_RUN:
             return fill_receipt(sz, sz, float(ref_px), True)
         try:
-            resp = await self.edgex.create_limit_order(
+            resp = await _fast.wait("edgex.submit",self.edgex.create_limit_order(
                 contract_id=sp["contract_id"],
                 size=qty_str,
                 price=px_str,
                 side=OrderSide.BUY if is_buy else OrderSide.SELL,
                 time_in_force=TimeInForce.IMMEDIATE_OR_CANCEL,
                 reduce_only=reduce_only,
-            )
+            ))
         except Exception as err:
             el_ms = (time.perf_counter() - t0) * 1000.0
-            S.note("err", f"EdgeX {sym} 下单异常 ({el_ms:.0f}ms): {str(err)[:160]}")
-            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason=str(err)[:120], uncertain=False, terminal=True)
-        el_ms = (time.perf_counter() - t0) * 1000.0
-        if not isinstance(resp, dict) or resp.get("code") != "SUCCESS":
-            S.note("err", f"EdgeX {sym} 下单失败 ({el_ms:.0f}ms): {str(resp)[:180]}")
-            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason=str(resp)[:120], uncertain=False, terminal=True)
-        oid = str(((resp.get("data") or {}).get("orderId")) or "")
-        filled = 0.0
-        avg_px = None
-        if oid:
-            await asyncio.sleep(0.08)
-            try:
-                fres = await self.edgex.get_order_fill_transactions(OrderFillTransactionParams(filter_order_id_list=[oid]))
-                rows = ((fres or {}).get("data") or {}).get("dataList") or []
-                tot_q = tot_not = 0.0
-                for row in rows:
-                    q = finite(row.get("fillSize")) or 0.0
-                    px = finite(row.get("fillPrice")) or 0.0
-                    if q > 0 and px > 0:
-                        tot_q += q
-                        tot_not += q * px
-                if tot_q > 0:
-                    filled = round(tot_q, sp["sz_dec"])
-                    avg_px = tot_not / tot_q
-            except Exception:
-                pass
-        S.rec_leg_ms("edgex", el_ms)
-        S.note("fill", f"EdgeX {sym} {el_ms:.0f}ms qty={filled:g} 终态=True")
-        return fill_receipt(sz, filled, avg_px, True, oid=oid)
+            S.note("err", f"EdgeX {sym} 下单结果待核 {type(err).__name__}")
+            return fill_receipt(sz,None,None,False,reason=type(err).__name__)
+        el_ms=(time.perf_counter()-t0)*1000
+        S.rec_leg_ms("edgex",el_ms)
+        data=resp.get("data") if isinstance(resp,dict) else None
+        oid=str(data.get("orderId") or "") if isinstance(data,dict) else ""
+        receipt=None
+        if oid and not (receipt and receipt["terminal"]):
+            deadline=time.monotonic()+.65
+            for delay in (0,.08,.18):
+                if time.monotonic()+delay>=deadline:break
+                if delay:await asyncio.sleep(delay)
+                remaining=deadline-time.monotonic()
+                if remaining<=0:break
+                try:
+                    found=await asyncio.wait_for(self.close_order_status(sym,"edgex",
+                            dict(oid=oid,requestedQty=sz,isBuy=is_buy)),timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+                if found and (not receipt or found["filled"]>=receipt["filled"]):
+                    receipt=found
+                if receipt and receipt["terminal"]:break
+        if not receipt or not receipt["terminal"]:
+            S.note("err",f"EdgeX {sym} 成交未确认，保留待核")
+            return receipt or fill_receipt(sz,None,None,False,oid=oid,reason="pending exchange evidence")
+        S.note("fill",f"EdgeX {sym} {el_ms:.1f}ms qty={receipt['filled']:g} 终态=True")
+        return receipt
 
     async def order_bp(self, sym: str, qty: float, is_buy: bool, ref_px: float, slip_bp: float, reduce_only: bool, pre_pos: float | None = None):
+        if not reduce_only and not _guard_fits_order(qty, _guard_qty_unit(self,sym,'bp')):
+            return fill_receipt(qty,0.,None,True,notSent=True,reason="invalid order quantity")
         t0 = time.perf_counter()
         if self.bp_priv is None or sym not in self.bp_spec:
             return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason="Backpack未就绪或无规格", terminal=True)
@@ -3256,6 +3635,8 @@ class MultiClients:
             worst = worst * (1.0 + slip_bp / 1e4) if is_buy else worst * (1.0 - slip_bp / 1e4)
         px_str, _ = quantize_dec(worst, sp["tick"], up=is_buy if reduce_only else not is_buy)
         qty_str, _ = quantize_dec(abs(qty), sp["step"], up=False)
+        if not reduce_only:
+            qty_str = _guard_qty_text(qty_str)
         sz = float(qty_str)
         S.note("order", f"Backpack {sym} {'买' if is_buy else '卖'} {qty_str} IOC 限价 {px_str}" + (" 只减仓" if reduce_only else ""))
         if DRY_RUN:
@@ -3271,24 +3652,39 @@ class MultiClients:
         if reduce_only:
             body["reduceOnly"] = True
         try:
-            code, resp = await self._bp_req("POST", "/api/v1/order", "orderExecute", body)
+            code, resp = await _fast.wait("bp.submit",self._bp_req("POST", "/api/v1/order", "orderExecute", body))
         except Exception as err:
             el_ms = (time.perf_counter() - t0) * 1000.0
-            S.note("err", f"Backpack {sym} 下单异常 ({el_ms:.0f}ms): {str(err)[:160]}")
-            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason=str(err)[:120], uncertain=False, terminal=True)
-        el_ms = (time.perf_counter() - t0) * 1000.0
-        if code not in (200, 201, 202) or not isinstance(resp, dict):
-            S.note("err", f"Backpack {sym} 下单失败 ({code}, {el_ms:.0f}ms): {str(resp)[:180]}")
-            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason=str(resp)[:120], uncertain=False, terminal=True)
-        oid = str(resp.get("id") or "")
-        filled = finite(resp.get("executedQuantity")) or 0.0
-        exec_quote = finite(resp.get("executedQuoteQuantity")) or 0.0
-        avg_px = (exec_quote / filled) if (filled > 0 and exec_quote > 0) else None
-        S.rec_leg_ms("bp", el_ms)
-        S.note("fill", f"Backpack {sym} {el_ms:.0f}ms qty={filled:g} 终态=True")
-        return fill_receipt(sz, round(filled, sp["sz_dec"]), avg_px, True, oid=oid)
+            S.note("err", f"Backpack {sym} 下单结果待核 {type(err).__name__}")
+            return fill_receipt(sz,None,None,False,reason=type(err).__name__)
+        el_ms=(time.perf_counter()-t0)*1000
+        S.rec_leg_ms("bp",el_ms)
+        oid=str(resp.get("id") or "") if isinstance(resp,dict) else ""
+        receipt=_fast.evidence("bp",resp,oid,sp,is_buy,sz,finite,fill_receipt) if code in (200,201,202) else None
+        if oid and not (receipt and receipt["terminal"]):
+            deadline=time.monotonic()+.65
+            for delay in (0,.08,.18):
+                if time.monotonic()+delay>=deadline:break
+                if delay:await asyncio.sleep(delay)
+                remaining=deadline-time.monotonic()
+                if remaining<=0:break
+                try:
+                    found=await asyncio.wait_for(self.close_order_status(sym,"bp",
+                            dict(oid=oid,requestedQty=sz,isBuy=is_buy)),timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+                if found and (not receipt or found["filled"]>=receipt["filled"]):
+                    receipt=found
+                if receipt and receipt["terminal"]:break
+        if not receipt or not receipt["terminal"]:
+            S.note("err",f"Backpack {sym} 成交未确认，保留待核")
+            return receipt or fill_receipt(sz,None,None,False,oid=oid,reason="pending exchange evidence")
+        S.note("fill",f"Backpack {sym} {el_ms:.1f}ms qty={receipt['filled']:g} 终态=True")
+        return receipt
 
     async def order_ondo(self, sym: str, qty: float, is_buy: bool, ref_px: float, slip_bp: float, reduce_only: bool, pre_pos: float | None = None):
+        if not reduce_only and not _guard_fits_order(qty, _guard_qty_unit(self,sym,'ondo')):
+            return fill_receipt(qty,0.,None,True,notSent=True,reason="invalid order quantity")
         t0 = time.perf_counter()
         if not ONDO_KEY_ID or not ONDO_API_SECRET or sym not in self.ondo_spec:
             return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason="Ondo未就绪或无规格", terminal=True)
@@ -3298,6 +3694,8 @@ class MultiClients:
             worst = worst * (1.0 + slip_bp / 1e4) if is_buy else worst * (1.0 - slip_bp / 1e4)
         px_str, _ = quantize_dec(worst, sp["tick"], up=is_buy if reduce_only else not is_buy)
         qty_str, _ = quantize_dec(abs(qty), sp["step"], up=False)
+        if not reduce_only:
+            qty_str = _guard_qty_text(qty_str)
         sz = float(qty_str)
         S.note("order", f"Ondo {sym} {'买' if is_buy else '卖'} {qty_str} IOC 限价 {px_str}" + (" 只减仓" if reduce_only else ""))
         if DRY_RUN:
@@ -3312,25 +3710,41 @@ class MultiClients:
             "reduceOnly": bool(reduce_only),
         }
         try:
-            code, resp = await self._ondo_req("POST", "/v1/perps/orders", body)
+            code, resp = await _fast.wait("ondo.submit",self._ondo_req("POST", "/v1/perps/orders", body))
         except Exception as err:
             el_ms = (time.perf_counter() - t0) * 1000.0
-            S.note("err", f"Ondo {sym} 下单异常 ({el_ms:.0f}ms): {str(err)[:160]}")
-            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason=str(err)[:120], uncertain=False, terminal=True)
+            S.note("err", f"Ondo {sym} 下单结果未知 {type(err).__name__} ({el_ms:.0f}ms)")
+            return fill_receipt(sz, None, None, False, reason=type(err).__name__)
         el_ms = (time.perf_counter() - t0) * 1000.0
         if code not in (200, 201) or not isinstance(resp, dict) or not resp.get("success"):
-            S.note("err", f"Ondo {sym} 下单失败 ({code}, {el_ms:.0f}ms): {str(resp)[:180]}")
-            return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason=str(resp)[:120], uncertain=False, terminal=True)
+            S.note("err", f"Ondo {sym} 下单未确认 HTTP {code} ({el_ms:.0f}ms)")
+            return fill_receipt(sz, None, None, False, reason=f"HTTP {code}")
         res = resp.get("result") or {}
+        if not isinstance(res,dict):
+            return fill_receipt(sz, None, None, False, reason="missing fill evidence")
         oid = str(res.get("orderId") or "")
-        filled = finite(res.get("filledSize")) or 0.0
+        filled=finite(res.get("filledSize"))
+        if filled is None:
+            return fill_receipt(sz,None,None,False,oid=oid,reason="missing fill evidence")
         cost = finite(res.get("filledCost")) or 0.0
         avg_px = (cost / filled) if (filled > 0 and cost > 0) else None
         S.rec_leg_ms("ondo", el_ms)
-        S.note("fill", f"Ondo {sym} {el_ms:.0f}ms qty={filled:g} 终态=True")
-        return fill_receipt(sz, round(filled, sp["sz_dec"]), avg_px, True, oid=oid)
+        status=str(res.get("status") or "").upper()
+        if status=="FULLYFILLED":
+            confirmed=self._ondo_evidence(sym,dict(oid=oid,requestedQty=sz,isBuy=is_buy),res)
+            if confirmed:
+                S.note("fill",f"Ondo {sym} {el_ms:.0f}ms qty={filled:g} 终态=True")
+                return confirmed
+            return fill_receipt(sz,None,None,False,oid=oid,reason="Ondo fullyfilled 回执字段不足或冲突，待按订单号复核")
+        terminal=(0<=filled<=sz+1e-10 and (status in ("CANCELED","CANCELLED","EXPIRED") or
+                  (status in ("FILLED","") and filled>0 and abs(filled-sz)<1e-10)))
+        S.note("fill", f"Ondo {sym} {el_ms:.0f}ms qty={filled:g} 终态={terminal}")
+        return fill_receipt(sz,round(filled,sp["sz_dec"]),avg_px,terminal,oid=oid)
+
 
     async def order(self, sym: str, vid: str, qty: float, is_buy: bool, ref_px: float, slip_bp: float, reduce_only: bool, pre_pos: float | None = None, *, entry_limit=None, client_order_id=None):
+        if not reduce_only and getattr(S,"loss",{}).get("triggered"):
+            return fill_receipt(qty,0.,None,True,notSent=True,reason="账户风控锁定")
         if vid == "io" and not reduce_only:
             S.note("err", f"v6.5 硬拦截：已永久禁用 Hyperliquid io ({vid}) 开仓")
             return dict(ok=False, filled=0.0, avgPx=None, ioc_miss=False, reason="已禁用HL-io开仓")
@@ -3354,6 +3768,7 @@ class MultiClients:
                                    client_order_id=client_order_id)
 
 
+_fast.attach(MultiClients,State)
 V = MultiClients()
 
 
@@ -3428,7 +3843,7 @@ async def ws_arcus():
                     B.ws_msg_t["arcus"] = t
                     if m.type != aiohttp.WSMsgType.TEXT:
                         continue
-                    d = json.loads(m.data)
+                    d = _fast.arc_loads(m.data)
                     # 1. RPC response for WS placeOrder
                     if "id" in d and isinstance(d.get("id"), int) and d["id"] in ARCUS_RPC_FUTS:
                         fut = ARCUS_RPC_FUTS.get(d["id"])
@@ -3461,9 +3876,7 @@ async def ws_arcus():
                             ap, asz = float(ba["price"]), float(ba["size"])
                             if 0 < bp <= ap and bs > 0 and asz > 0:
                                 prev = B.books[sym]["arcus"]
-                                tb = [(p, q) for p, q in prev["bids"] if p < bp][:12]
-                                ta = [(p, q) for p, q in prev["asks"] if p > ap][:12]
-                                B.books[sym]["arcus"] = dict(bids=[(bp, bs)] + tb, asks=[(ap, asz)] + ta, t=t)
+                                B.books[sym]["arcus"] = _arc_top(prev,bp,bs,ap,asz,t)
                                 BOOK_WAKE.set()
         except Exception as e:
             log.warning("Arcus WS: %s", e)
@@ -3509,7 +3922,7 @@ async def ws_hl():
                     B.ws_msg_t["hl"] = t
                     if m.type != aiohttp.WSMsgType.TEXT:
                         continue
-                    d = json.loads(m.data)
+                    d = _fast.loads(m.data)
                     ch = d.get("channel")
                     data = d.get("data")
                     if ch == "orderUpdates":
@@ -3570,8 +3983,8 @@ async def poll_hl_stale():
                             b, a = d["levels"]
                             bl = [(float(x["px"]), float(x["sz"])) for x in b[:12]]
                             al = [(float(x["px"]), float(x["sz"])) for x in a[:12]]
-                            if bl and al and bl[0][0] <= al[0][0] and B.books[sym][vid]["t"] <= req_t:
-                                B.books[sym][vid] = dict(bids=bl, asks=al, t=now_ms())
+                            if bl and al and bl[0][0] <= al[0][0] and B.books[sym][vid]["t"] < req_t <= now_ms():
+                                B.books[sym][vid] = dict(bids=bl, asks=al, t=req_t)
                 except Exception:
                     pass
 
@@ -3583,9 +3996,11 @@ async def poll_hl_stale():
 
 
 async def ws_lt():
+    _lt_backoff = 1.5
     while True:
         try:
             async with aiohttp.ClientSession() as s, s.ws_connect(LT_WS, heartbeat=25) as ws:
+                seen_lt={}
                 B.ws_conn["lt"] = True
                 B.ws_msg_t["lt"] = now_ms()
                 for meta in SYMBOLS:
@@ -3593,11 +4008,12 @@ async def ws_lt():
                     if mid is not None:
                         await ws.send_json({"type": "subscribe", "channel": f"order_book/{mid}"})
                 async for m in ws:
+                    _lt_backoff = 1.5
                     t = now_ms()
                     B.ws_msg_t["lt"] = t
                     if m.type != aiohttp.WSMsgType.TEXT:
                         continue
-                    d = json.loads(m.data)
+                    d = _fast.loads(m.data)
                     if d.get("type") == "ping":
                         await ws.send_json({"type": "pong"})
                         continue
@@ -3612,7 +4028,17 @@ async def ws_lt():
                     sym = LT_ID_TO_BASE.get(mid)
                     if not sym:
                         continue
+                    snapshot=str(d.get("type","")).startswith("subscribed")
+                    off=int(ob.get("nonce") or ob.get("offset") or 0)
+                    if not snapshot:
+                        if sym not in seen_lt: continue
+                        if seen_lt[sym] and not off:break
+                        if off and off<=seen_lt[sym]:continue
+                        if ob.get("begin_nonce") is not None and ob.get("nonce") and int(ob["begin_nonce"])!=seen_lt[sym]:break
+                    seen_lt[sym]=off
+                    B._lt_sorted.pop(sym,None)
                     if str(d.get("type", "")).startswith("subscribed"):
+                        _guard_lt_history.pop(sym,None)
                         B.lt_b[sym], B.lt_a[sym] = {}, {}
                     bm, am = B.lt_b[sym], B.lt_a[sym]
                     for x in ob.get("bids", []):
@@ -3629,14 +4055,24 @@ async def ws_lt():
                             am.pop(k, None)
                     B.lt_t[sym] = t
                     BOOK_WAKE.set()
-                    if bm and am and max(map(float, bm)) >= min(map(float, am)):
+                    best_bid = _fast.book(bm,True,False)
+                    best_ask = _fast.book(am,False,False)
+                    _guard_lt_update(sym,t,best_bid,best_ask)
+                    if bm and am and best_bid >= best_ask:
                         log.warning("Lighter %s (#%d) crossed book, reconnecting", sym, mid)
                         break
         except Exception as e:
             log.warning("Lighter WS: %s", e)
         finally:
+            _guard_lt_history.clear()
+            B._lt_sorted.clear()
+            for k in B.lt_t:
+                B.lt_t[k]=0
+                B.lt_a[k]={}
+                B.lt_b[k]={}
             B.ws_conn["lt"] = False
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(_lt_backoff)
+        _lt_backoff = min(10.0, _lt_backoff * 2.0)
 
 
 async def ws_aster():
@@ -3648,14 +4084,14 @@ async def ws_aster():
             async with aiohttp.ClientSession() as s, s.ws_connect(url, heartbeat=25) as ws:
                 B.ws_conn["aster"] = True
                 B.ws_msg_t["aster"] = now_ms()
-                # Seed initial REST depth snapshots for quiet off-hours symbols so 12/12 light up immediately
-                await asyncio.gather(*(V.refresh_one_book(m["sym"], "aster") for m in SYMBOLS if m.get("aster")), return_exceptions=True)
+                seqs={}
+
                 async for m in ws:
                     t = now_ms()
                     B.ws_msg_t["aster"] = t
                     if m.type != aiohttp.WSMsgType.TEXT:
                         continue
-                    d = json.loads(m.data)
+                    d = _fast.loads(m.data)
                     dat = d.get("data") if isinstance(d, dict) and "data" in d else d
                     if not isinstance(dat, dict):
                         continue
@@ -3663,6 +4099,14 @@ async def ws_aster():
                     sym = ASTER_SYM_TO_BASE.get(asym)
                     if not sym:
                         continue
+                    seq=int(dat.get("u") or dat.get("lastUpdateId") or dat.get("E") or 0)
+                    event=int(dat.get("E") or dat.get("T") or 0)
+                    if seq<=seqs.get(sym,0): continue
+                    if event>=10**12:
+                        if event>t+250 or t-event>250:continue
+                        t=min(t,event)
+                    seqs[sym]=seq
+                    if B.books[sym].get("aster",{}).get("t",0)>t:continue
                     raw_b = dat.get("b") or dat.get("bids") or []
                     raw_a = dat.get("a") or dat.get("asks") or []
                     bl = sorted(((float(p), float(q)) for p, q in raw_b[:12] if float(q) > 0), key=lambda x: x[0], reverse=True)
@@ -3673,6 +4117,8 @@ async def ws_aster():
         except Exception as e:
             log.warning("Aster WS: %s", e)
         finally:
+            for book in B.books.values():
+                if "aster" in book:book["aster"]["t"]=0
             B.ws_conn["aster"] = False
         await asyncio.sleep(1.5)
 
@@ -3700,7 +4146,7 @@ async def ws_edgex():
                         continue
                     t_now = now_ms()
                     B.ws_msg_t["edgex"] = t_now
-                    data = json.loads(msg.data)
+                    data = _fast.loads(msg.data)
                     mtype = data.get("type")
                     if mtype == "ping":
                         await ws.send_json({"type": "pong", "time": data.get("time", str(t_now))})
@@ -3768,15 +4214,19 @@ async def ws_bp():
                 if not sp:
                     return
                 try:
+                    snap_start = now_ms()
+                    snap_old = _guard_book_stamp(sym_s,"bp")
                     async with V.session().get(f"{BP_REST}/api/v1/depth", params={"symbol": sp["symbol"], "limit": 20}) as r:
                         if r.status == 200:
                             d = await r.json()
+                            if not _guard_snapshot(sym_s,"bp",snap_start,snap_old):
+                                return
                             bp_b[sym_s] = {float(p): float(q) for p, q in (d.get("bids") or []) if float(q) > 0}
                             bp_a[sym_s] = {float(p): float(q) for p, q in (d.get("asks") or []) if float(q) > 0}
                             bl = sorted(bp_b[sym_s].items(), key=lambda kv: kv[0], reverse=True)[:12]
                             al = sorted(bp_a[sym_s].items(), key=lambda kv: kv[0])[:12]
                             if bl and al and bl[0][0] <= al[0][0]:
-                                B.books[sym_s]["bp"] = dict(bids=bl, asks=al, t=now_ms())
+                                B.books[sym_s]["bp"] = dict(bids=bl, asks=al, t=snap_start)
                                 BOOK_WAKE.set()
                 except Exception:
                     pass
@@ -3804,7 +4254,7 @@ async def ws_bp():
                             continue
                         t_now = now_ms()
                         B.ws_msg_t["bp"] = t_now
-                        raw = json.loads(msg.data)
+                        raw = _fast.loads(msg.data)
                         d = raw.get("data") or {}
                         if d.get("e") != "depth":
                             continue
@@ -3849,6 +4299,7 @@ async def ws_ondo():
     """Real-time Ondo Perps WebSocket depthBooksPerps full-snapshot stream across all 20 US stock perpetuals."""
     ondo_ws_url = ENV("ONDO_WS_URL", "wss://api.ondoperps.xyz/ws")
     await asyncio.sleep(1.0)
+    _ondo_backoff = 2.0
     while True:
         try:
             if not V.ondo_spec:
@@ -3877,9 +4328,10 @@ async def ws_ondo():
                     async for msg in ws:
                         if msg.type != aiohttp.WSMsgType.TEXT:
                             continue
+                        _ondo_backoff = 2.0
                         t_now = now_ms()
                         B.ws_msg_t["ondo"] = t_now
-                        raw = json.loads(msg.data)
+                        raw = _fast.loads(msg.data)
                         if raw.get("type") != "update" or raw.get("channel") != "depthBooksPerps":
                             continue
                         rows = raw.get("data") or []
@@ -3898,9 +4350,12 @@ async def ws_ondo():
                     pf_task.cancel()
         except Exception as e:
             log.warning("ws_ondo: %s", e)
+            if "429" in str(e):
+                _ondo_backoff = max(_ondo_backoff, 10.0)
         finally:
             B.ws_conn["ondo"] = False
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(_ondo_backoff)
+        _ondo_backoff = min(30.0, _ondo_backoff * 2.0)
 
 
 async def keep_connections_warm():
@@ -3933,12 +4388,22 @@ async def auto_settle_pending_bills():
         keep = []
         for rec in list(S.recoveries):
             if rec.get("phase") == "closed" and rec.get("flatVerified") is True:
-                has_fill = any((finite(o.get("filled")) or 0.0) > 0 for o in (rec.get("opening") or []) + (rec.get("closing") or []))
-                if not has_fill and finite(rec.get("u")) is None and not isinstance(rec.get("pnlVerifiedNano"), int):
-                    changed = True
+                orders=(rec.get("opening") or [])+(rec.get("closing") or [])
+                if not orders or any(not o.get("terminal") or not o.get("quantityConfirmed") or finite(o.get("filled")) is None for o in orders):
+                    if not rec.get("auditPending") and not isinstance(rec.get("pnlVerifiedNano"),int):
+                        rec["auditPending"]=True
+                        changed=True
+                    keep.append(rec)
                     continue
-                if not isinstance(rec.get("pnlVerifiedNano"), int) and rec.get("billSource") != "suspect":
-                    if int(rec.get("_billTries", 0)) < 5:
+                if all(o["filled"]==0 for o in orders):
+                    keep.append(rec)
+                    continue
+
+
+
+                if not rec.get("manualArchive") and not isinstance(rec.get("pnlVerifiedNano"), int) and rec.get("billSource") != "suspect":
+                    if rec.get("_billRetryAt",0)<=now_ms():
+                        rec["_billRetryAt"]=now_ms()+min(3600000,30000*2**min(7,int(rec.get("_billTries",0))))
                         rec["_billTries"] = int(rec.get("_billTries", 0)) + 1
                         asyncio.create_task(verify_recovery_bill_async(rec))
                         if _reconcile_recovery_row(rec):
@@ -3947,9 +4412,10 @@ async def auto_settle_pending_bills():
         if len(keep) != len(S.recoveries):
             S.recoveries = keep
             changed = True
-        for row in S.trades[-30:]:
-            if row.get("live") and not isinstance(row.get("pnlVerifiedNano"), int) and not row.get("pendingCloseBasis"):
-                if int(row.get("_billTries", 0)) < 5:
+        for row in S.trades:
+            if not row.get("manualArchive") and row.get("closeOrders") and row.get("live") and (row.get("billSource")=="partial" or not isinstance(row.get("pnlVerifiedNano"), int)) and not row.get("pendingCloseBasis"):
+                if row.get("_billRetryAt",0)<=now_ms():
+                    row["_billRetryAt"]=now_ms()+min(3600000,30000*2**min(7,int(row.get("_billTries",0))))
                     row["_billTries"] = int(row.get("_billTries", 0)) + 1
                     asyncio.create_task(verify_trade_bill_async(row))
                     if _reconcile_trade_row(row):
@@ -3989,33 +4455,150 @@ async def refresh_positions_funding(force: bool = False):
         S.save_async()
 
 
+_loss18_wake=asyncio.Event()
+
+def _loss18_trip(t,net):
+    l=S.loss
+    if l.get("flatten18") or net+1e-9<float(l["limitUsd"]):return
+    S.mode_epoch=getattr(S,"mode_epoch",0)+1
+    S.mode="stopped"
+    l.update(triggered=True,triggeredAt=t,triggeredLoss=net,flatten18="pending",flatChecks18=0,
+             detail18="已锁定开仓，正在撤单并核对全部仓位")
+    S.alert=f"账户亏损 {net:.4f} U 触发全平，禁止新开仓"
+    _loss18_wake.set()
+    S.note("err",S.alert)
+    S.save()
+
+async def _loss18_snapshot():
+    results=await asyncio.wait_for(V.read_all_accounts(),10.)
+    for w,r in zip(WALLETS,results,strict=True):
+        if w in ACTIVE_WALLETS and (not isinstance(r,tuple) or not r or finite(r[0]) is None or not wallet_snapshot_fresh(w)):
+            raise RuntimeError("账户快照无效 "+w)
+    return {(s,v):q for s,v,q in any_open_positions() if q}
+
+async def _loss18_untracked(actual):
+    if S.entryIntent or S.single_legs or S.positions or not actual:return
+    # Previously dedicated accounts: only adopt positions in configured markets after two flat-order checks.
+    if await open_order_issues():return
+    await asyncio.sleep(.35)
+    if await _loss18_snapshot()!=actual or await open_order_issues():return
+    if S.entryIntent or S.single_legs or S.positions or S.loss.get("flatten18")!="pending":return
+    for (sym,v),q in actual.items():
+        if v not in ("arcus","aster","lt","bp","ondo","edgex") or not _guard_number(q):continue
+        if not wallet_snapshot_fresh(v) or cached_pos(sym,v)!=q:continue
+        ident=f"stop18-{now_ms()}-{sym}-{v}"
+        entry=finite((WAL[v]["pos"].get(sym) or {}).get("entry"))
+        S.single_legs.append(dict(id=ident,sym=sym,vid=v,buy=q>0,qty=abs(q),entry_px=entry or 0.,
+                                  opened_at=time.time(),sl_bp=-15.,max_sec=180,lossExit18=True))
+        S.recoveries.append(dict(id=ident,sym=sym,pk=v,t=now_ms(),qty=abs(q),phase="guarding",
+            mode="single_leg_guard",reason="账户止损复核到未登记仓位，开仓流水待核",pendingPnl=True,
+            flatVerified=False,opening=[],closing=[],lastPositions={v:q}))
+        S.note("err",f"{sym}/{v} 两次核实余仓 {q:g}，转入账户止损")
+    S.save()
+
+async def _loss18_sweep():
+    problems=[]
+    if S.entryIntent:
+        try:await resolve_entry_intent()
+        except Exception:problems.append("开仓回报仍待核实")
+    for p in list(S.positions):
+        if any(sl.get("sym")==p["sym"] for sl in S.single_legs):
+            problems.append(p["sym"]+" 先退出未配平余仓")
+            continue
+        try:
+            for v in (p["a"],p["b"]):
+                if not B.fresh(p["sym"],v,now_ms()):
+                    await asyncio.wait_for(V.refresh_one_book(p["sym"],v),3.)
+            if not all(B.fresh(p["sym"],v,now_ms()) for v in (p["a"],p["b"])):
+                problems.append(p["sym"]+" 行情过期")
+                continue
+            await close_pair_trade(p,"一键全平")
+        except Exception as e:problems.append(p["sym"]+" 平仓待核 "+type(e).__name__)
+    if S.single_legs:await manage_single_legs()
+    problems.extend(await open_order_issues())
+    actual=await _loss18_snapshot()
+    if actual and not problems:
+        await _loss18_untracked(actual)
+    if S.entryIntent:problems.append("原始委托未核实")
+    if S.positions:problems.append(f"{len(S.positions)} 笔配对仓位待核")
+    if S.single_legs:problems.append(f"{len(S.single_legs)} 笔单腿待核")
+    for (s,v),q in actual.items():problems.append(f"{s}/{v} 余仓 {q:g}")
+    return problems
+
+def _loss18_status(problems):
+    l=S.loss
+    checks=0 if problems else l.get("flatChecks18",0)+1
+    l["flatChecks18"]=checks
+    if checks>=2:
+        l.update(flatten18="verified",verifiedAt18=now_ms())
+        msg="已连续两次核实空仓、无挂单，保持停止开仓，需手动重置基线"
+    else:
+        msg="全平待核实 · "+(" ｜ ".join(problems[:10]) or "首次核实空仓，等待复查")
+    if l.get("detail18")!=msg:
+        S.alert=l["detail18"]=msg
+        S.note("sys" if checks>=2 else "err",msg)
+    S.save()
+
+async def _loss18_step():
+    l=S.loss
+    if l.get("flatten18")!="pending":return
+    S.mode="stopped"
+    if getattr(S,"_quarantine",False) or not V.ready:
+        _loss18_status(["交易客户端未就绪或状态文件异常"])
+        return
+    if S.busy:
+        await open_order_issues(("Arcus","Aster"),cancel_resting=True)
+        _loss18_status(["正在等待在途委托结束，保持开仓锁定"])
+        return
+    S.busy=True
+    try:
+        # Only the two maker routes can leave resting orders. Recheck all six venues.
+        cancelled=asyncio.create_task(open_order_issues(("Arcus","Aster"),cancel_resting=True))
+        try:
+            problems=await _loss18_sweep()
+        finally:
+            issues=await cancelled
+        _loss18_status(problems+issues)
+    except Exception as e:
+        _loss18_status(["全平检查失败 "+type(e).__name__])
+    finally:
+        S.busy=False
+
+async def _loss18_loop():
+    if S.loss.get("flatten18")=="pending":S.loss["flatChecks18"]=0
+    while True:
+        try:
+            _loss18_wake.clear()
+            if S.loss.get("flatten18")=="pending":
+                await _loss18_step()
+                await asyncio.sleep(1.5)
+            else:
+                await _loss18_wake.wait()
+        except Exception as err:
+            log.warning("account stop worker %s",type(err).__name__)
+            await asyncio.sleep(1.)
+
+
 async def poll_balances():
-    breach_streak = 0
     last_recon_try = 0.0
     last_bill_sweep = 0.0
     last_fund_sync = 0.0
     while True:
         try:
             res = await V.read_all_accounts()
-            if V.ready and not V.startup_reconciled and not S.busy and (time.time() - last_recon_try >= 8.0):
-                last_recon_try = time.time()
-                await V.reconcile_startup(res)
-            if V.ready and (time.time() - last_bill_sweep >= 15.0):
-                last_bill_sweep = time.time()
-                await auto_settle_pending_bills()
-            if V.ready and S.positions and (time.time() - last_fund_sync >= 600.0):
-                last_fund_sync = time.time()
-                asyncio.create_task(refresh_positions_funding())
             t = now_ms()
             eqs = {}
             all_ok = True
-            for wid, r in zip(WALLETS, res):
+            for wid, r in zip(WALLETS, res,strict=True):
                 if not isinstance(r, tuple) or r[0] is None or not wallet_snapshot_fresh(wid):
                     if wid in ACTIVE_WALLETS:
                         all_ok = False
                 else:
                     eqs[wid] = float(r[0])
-            if all_ok:
+            base=S.loss.get("baseline") or {}
+            if base and (any(w not in base for w in ACTIVE_WALLETS) or finite(base.get("total")) is None):
+                raise ValueError("账户基准范围或金额无效")
+            if all_ok and all(finite(eqs.get(w)) is not None for w in ACTIVE_WALLETS):
                 # v5.0: track ONLY active 3-venue equity (Arcus+Lighter+Aster) so moving/withdrawing HL funds NEVER trips the loss breaker!
                 tot = sum(eqs[w] for w in ACTIVE_WALLETS)
                 S.loss["last"] = dict(**eqs, total=tot, t=t)
@@ -4026,22 +4609,26 @@ async def poll_balances():
                 S.loss["netLoss"] = net_loss
                 S.loss["ready"] = True
                 S.loss["anomaly"] = None
-                if not S.loss.get("triggered"):
-                    if (not S.busy) and (net_loss + 1e-9 >= float(S.loss["limitUsd"])):
-                        breach_streak += 1
-                        if breach_streak >= 3:
-                            S.loss["triggered"] = True
-                            S.loss["triggeredAt"] = t
-                            S.loss["triggeredLoss"] = net_loss
-                            S.alert = "五所合计净亏损已达上限，已停止新开仓；已有持仓仍按止损、回归和到时退出"
-                            S.note("err", f"{S.alert} (连续3次核验实亏 {net_loss:.2f}U)")
-                            S.save()
-                    else:
-                        breach_streak = 0
-                elif not S.alert:
-                    S.alert = "五所合计净亏损已达上限，已停止新开仓；已有持仓仍按止损、回归和到时退出"
+                if not math.isfinite(tot) or not math.isfinite(base_tot):raise ValueError("invalid equity")
+                _loss18_trip(t,net_loss)
+                if S.loss.get("flatten18")=="verified" and (S.entryIntent or S.single_legs or S.positions or any_open_positions()):
+                    S.loss.update(flatten18="pending",flatChecks18=0,detail18="复查发现迟到仓位，重新全平")
+                    S.save()
+                    _loss18_wake.set()
             else:
-                S.loss["ready"] = False
+                S.loss["ready"]=False
+            if S.loss.get("flatten18")=="pending":
+                await asyncio.sleep(2.)
+                continue
+            if V.ready and not V.startup_reconciled and not S.busy and (time.time() - last_recon_try >= 8.0):
+                last_recon_try = time.time()
+                await V.reconcile_startup(res)
+            if V.ready and (time.time() - last_bill_sweep >= 15.0):
+                last_bill_sweep = time.time()
+                await auto_settle_pending_bills()
+            if V.ready and S.positions and (time.time() - last_fund_sync >= 600.0):
+                last_fund_sync = time.time()
+                asyncio.create_task(refresh_positions_funding())
         except Exception as e:
             S.loss["ready"] = False
             log.warning("poll_balances err: %s", e)
@@ -4233,6 +4820,8 @@ def pair_median(bkey: str, t: int, fallback: float) -> float:
     return m
 
 
+import anth_native as _native
+
 def eval_sym_pair(sym: str, va: str, vb: str, t: int, notional: float, strict_age_ms: int | None = None):
     pk = f"{va}_{vb}"
     bkey = f"{sym}:{pk}"
@@ -4254,60 +4843,67 @@ def eval_sym_pair(sym: str, va: str, vb: str, t: int, notional: float, strict_ag
         S.buckets.setdefault(bkey, {})[bkt] = mid_spr
     med, n_med = pair_median_with_n(bkey, t, mid_spr)
 
-    a_sell_px, a_bid_dep, a_sell_marg = B.vwap_depth_marginal(sym, va, False, notional)
-    a_buy_px, a_ask_dep, a_buy_marg = B.vwap_depth_marginal(sym, va, True, notional)
-    b_sell_px, b_bid_dep, b_sell_marg = B.vwap_depth_marginal(sym, vb, False, notional)
-    b_buy_px, b_ask_dep, b_buy_marg = B.vwap_depth_marginal(sym, vb, True, notional)
-
-    min_dep = notional * 1.2
-    if a_sell_px and b_buy_px and a_bid_dep >= min_dep and b_ask_dep >= min_dep:
-        spr_s = (a_sell_px / b_buy_px - 1.0) * 1e4
-        dev_s = spr_s - med
-        dep_ok_s = True
-    else:
-        spr_s = (ba_bid / bb_ask - 1.0) * 1e4
-        dev_s = spr_s - med
-        dep_ok_s = False
-
-    if a_buy_px and b_sell_px and a_ask_dep >= min_dep and b_bid_dep >= min_dep:
-        spr_l = (a_buy_px / b_sell_px - 1.0) * 1e4
-        dev_l = med - spr_l
-        dep_ok_l = True
-    else:
-        spr_l = (ba_ask / bb_bid - 1.0) * 1e4
-        dev_l = med - spr_l
-        dep_ok_l = False
-
     fee_bp = pair_rt_fee_bp(va, vb, sym)
-    raw_edge_s = spr_s
-    raw_edge_l = -spr_l
-    # v5.4 IRON LAW #1: NEVER sell the cheaper exchange and buy the more expensive exchange!
-    # Require raw_edge >= 0.0 (sell_px >= buy_px) even when rolling basis median is warmed up!
-    if n_med >= 18:
-        edge_s = dev_s if raw_edge_s >= 0.0 else min(raw_edge_s, dev_s)
-        edge_l = dev_l if raw_edge_l >= 0.0 else min(raw_edge_l, dev_l)
+    left,right=B.get(sym,va),B.get(sym,vb)
+    native_result=_native.pair(left["bids"],left["asks"],right["bids"],right["asks"],
+                                 notional,med,n_med>=18,fee_bp)
+    if native_result is not None:
+        best_dir,best_dev,best_raw,best_spr,net_dev,vwap_a,vwap_b,marg_a,marg_b,dep_ok,min_depth=native_result
     else:
-        edge_s = min(raw_edge_s, dev_s)
-        edge_l = min(raw_edge_l, dev_l)
+        a_sell_px, a_bid_dep, a_sell_marg = B.vwap_depth_marginal(sym, va, False, notional)
+        a_buy_px, a_ask_dep, a_buy_marg = B.vwap_depth_marginal(sym, va, True, notional)
+        b_sell_px, b_bid_dep, b_sell_marg = B.vwap_depth_marginal(sym, vb, False, notional)
+        b_buy_px, b_ask_dep, b_buy_marg = B.vwap_depth_marginal(sym, vb, True, notional)
 
-    best_dir = "S" if edge_s >= edge_l else "L"
-    best_dev = edge_s if best_dir == "S" else edge_l
-    best_raw = raw_edge_s if best_dir == "S" else raw_edge_l
-    best_spr = spr_s if best_dir == "S" else spr_l
-    dep_ok = dep_ok_s if best_dir == "S" else dep_ok_l
-    net_dev = best_dev - fee_bp
+        min_dep = notional * 1.2
+        if a_sell_px and b_buy_px and a_bid_dep >= min_dep and b_ask_dep >= min_dep:
+            spr_s = (a_sell_px / b_buy_px - 1.0) * 1e4
+            dev_s = spr_s - med
+            dep_ok_s = True
+        else:
+            spr_s = (ba_bid / bb_ask - 1.0) * 1e4
+            dev_s = spr_s - med
+            dep_ok_s = False
 
-    if best_dir == "S":
-        vwap_a = a_sell_px or ba_bid
-        vwap_b = b_buy_px or bb_ask
-        marg_a = a_sell_marg or vwap_a
-        marg_b = b_buy_marg or vwap_b
-    else:
-        vwap_a = a_buy_px or ba_ask
-        vwap_b = b_sell_px or bb_bid
-        marg_a = a_buy_marg or vwap_a
-        marg_b = b_sell_marg or vwap_b
+        if a_buy_px and b_sell_px and a_ask_dep >= min_dep and b_bid_dep >= min_dep:
+            spr_l = (a_buy_px / b_sell_px - 1.0) * 1e4
+            dev_l = med - spr_l
+            dep_ok_l = True
+        else:
+            spr_l = (ba_ask / bb_bid - 1.0) * 1e4
+            dev_l = med - spr_l
+            dep_ok_l = False
 
+        raw_edge_s = spr_s
+        raw_edge_l = -spr_l
+        # v5.4 IRON LAW #1: NEVER sell the cheaper exchange and buy the more expensive exchange!
+        # Require raw_edge >= 0.0 (sell_px >= buy_px) even when rolling basis median is warmed up!
+        if n_med >= 18:
+            edge_s = dev_s if raw_edge_s >= 0.0 else min(raw_edge_s, dev_s)
+            edge_l = dev_l if raw_edge_l >= 0.0 else min(raw_edge_l, dev_l)
+        else:
+            edge_s = min(raw_edge_s, dev_s)
+            edge_l = min(raw_edge_l, dev_l)
+
+        best_dir = "S" if edge_s >= edge_l else "L"
+        best_dev = edge_s if best_dir == "S" else edge_l
+        best_raw = raw_edge_s if best_dir == "S" else raw_edge_l
+        best_spr = spr_s if best_dir == "S" else spr_l
+        dep_ok = dep_ok_s if best_dir == "S" else dep_ok_l
+        net_dev = best_dev - fee_bp
+
+        if best_dir == "S":
+            vwap_a = a_sell_px or ba_bid
+            vwap_b = b_buy_px or bb_ask
+            marg_a = a_sell_marg or vwap_a
+            marg_b = b_buy_marg or vwap_b
+        else:
+            vwap_a = a_buy_px or ba_ask
+            vwap_b = b_sell_px or bb_bid
+            marg_a = a_buy_marg or vwap_a
+            marg_b = b_sell_marg or vwap_b
+
+        min_depth=min(a_bid_dep,b_ask_dep) if best_dir=="S" else min(a_ask_dep,b_bid_dep)
     bound_blocked = False
     if va == "arcus":
         bound_blocked = arcus_bound_blocks(sym, sell_arcus=(best_dir == "S"))
@@ -4327,7 +4923,7 @@ def eval_sym_pair(sym: str, va: str, vb: str, t: int, notional: float, strict_ag
         vwapA=vwap_a, vwapB=vwap_b, margA=marg_a, margB=marg_b,
         depOk=dep_ok, boundBlocked=bound_blocked,
         coolRemMs=pair_backoff_rem_ms(sym, pk, t),
-        minDep=min(a_bid_dep, b_ask_dep) if best_dir == "S" else min(a_ask_dep, b_bid_dep),
+        minDep=min_depth,
     )
 
 
@@ -4358,18 +4954,21 @@ def update_sym_lock(sym: str, evals: list, t: int):
     return lk, cur_max
 
 
-def loss_blocked():
-    if getattr(S, "entryIntent", None):
+def loss_blocked(owned_intent=None):
+    if getattr(S,"entryIntent",None) and S.entryIntent is not owned_intent:
         return True, "开仓回报尚待核对，暂不新开仓"
     if not V.startup_reconciled or any(p.get("closing") or p.get("reconcileRequired") for p in S.positions):
         return True, "仓位尚待核对，暂不新开仓"
     if not all(wallet_snapshot_fresh(w) for w in ACTIVE_WALLETS):
         return True, "等待有效账户快照，暂不新开仓"
     if S.loss.get("triggered"):
-        return True, "三所合计净亏损已达上限，已停止新开仓"
+        return True, "账户合计净亏损已达上限，已停止新开仓"
+    if (S.loss.get("ready") and finite(S.loss.get("netLoss")) is not None
+            and S.loss["netLoss"]+1e-9 >= float(S.loss.get("limitUsd",5))):
+        return True, "权益触线核验中，暂停新开仓"
     last = S.loss.get("last")
     if not S.loss.get("ready") or not last or now_ms() - last.get("t", 0) > EQUITY_MAX_AGE_MS:
-        return True, "三所权益尚未刷新就绪，暂不新开仓"
+        return True, "账户权益尚未刷新就绪，暂不新开仓"
     return False, None
 
 
@@ -4594,11 +5193,11 @@ def should_yield_maker_quote(quoting_sym: str, t: int) -> bool:
 
 
 async def auto_flatten_stray_orphans(target_sym: str | None = None) -> bool:
-    """v5.2 Anti-Bleeding Orphan Watchdog:
-    If any active venue holds an untracked single-leg position NOT belonging to `S.positions`,
-    re-verify via fresh account read and IMMEDIATELY reduce-only IOC flatten it to 0 instead of
-    halting and letting a naked $80 directional position bleed for hours!
-    Returns True if all stray orphans are cleared, False if manual intervention is required."""
+    """Unknown inventory has no verified owner. Never send orders for it."""
+
+
+
+
     tracked = set()
     intent = getattr(S, "entryIntent", None)
     if intent:
@@ -4614,39 +5213,57 @@ async def auto_flatten_stray_orphans(target_sym: str | None = None) -> bool:
     ]
     if not cands:
         return True
-    account_readers = {"arcus": V.read_arcus, "aster": V.read_aster, "lt": V.read_lt}
-    all_cleared = True
-    for s, v, _ in cands:
+    msg="未登记持仓，暂停开仓并等待归属核实 "+", ".join(f"{s}/{v} {q:g}" for s,v,q in cands)
+    V.startup_reconciled=False
+    for s,v,q in cands:
         try:
-            await account_readers[v]()
-            cur_q = cached_pos(s, v)
-            if cur_q == 0:
-                continue
-            S.note("err", f"检测到未登记仓位 {s}/{v} qty={cur_q:g}，复核后只减仓")
-            SYM_CLOSE_COOL[s] = max(SYM_CLOSE_COOL.get(s, 0), now_ms() + 60_000)
-            for _ in range(2):
-                if not B.fresh(s, v, now_ms(), EXEC_FRESH_MS):
-                    await V.refresh_one_book(s, v)
-                if not B.fresh(s, v, now_ms(), EXEC_FRESH_MS):
-                    raise RuntimeError("缺少有效价格")
-                bid, ask, _ = B.top(s, v)
-                await V.order(s, v, abs(cur_q), cur_q < 0, ask if cur_q < 0 else bid,
-                              35.0, True, pre_pos=cur_q)
-                await asyncio.sleep(0.45)
-                await account_readers[v]()
-                cur_q = cached_pos(s, v)
-                if cur_q == 0:
-                    break
-            if cur_q != 0:
-                raise RuntimeError(f"残量 {cur_q:g}")
-            S.note("sys", f"{s}/{v} 孤仓已核实归零")
-        except Exception as err:
-            all_cleared = False
-            msg = f"{s}/{v} 未登记仓位尚待核实（{type(err).__name__}: {err}），下轮继续重试"
-            log.warning("%s", msg)
-            S.note("err", msg)
-    S.save()
-    return all_cleared
+            if v in ("arcus","lt","aster"):await getattr(V,"read_"+v)()
+            else:await V.read_pos_pair(s,v,v)
+        except Exception:
+            msg+=" 账户复核失败"
+    if getattr(S,"alert",None)!=msg:
+        S.alert=msg
+        S.note("err",msg)
+        S.save()
+    return False
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 def entry_order_intent(intent, key, vid, qty, is_buy, via, *, persist: bool = True):
@@ -4657,19 +5274,36 @@ def entry_order_intent(intent, key, vid, qty, is_buy, via, *, persist: bool = Tr
     rows.append(order)
     S.entryIntent = intent
     if persist:
-        S.save_wal()  # <0.3ms atomic WAL before the request can leave this process
+        raise RuntimeError("use persist=False then await save_wal_async before dispatch")
     return order
 
 
 def save_order_evidence(order, receipt, *, persist: bool = True):
     if not isinstance(receipt, dict):
         return
-    for name in ("oid", "clientOrderId", "filled", "avgPx", "priceConfirmed", "terminal", "quantityConfirmed"):
-        if receipt.get(name) is not None:
-            order[name] = receipt[name]
+    for key in ("oid","clientOrderId"):
+        if (order.get(key) not in (None,"") and receipt.get(key) not in (None,"")
+                and str(order[key])!=str(receipt[key])):
+            order.update(terminal=False,quantityConfirmed=False)
+            return
+    old=finite(order.get("filled")) or 0.
+    new=finite(receipt.get("filled"))
+    if new is not None and (new<0 or new+1e-12<old or new>(finite(order.get("requestedQty")) or float("inf"))+1e-10):
+        order.update(terminal=False,quantityConfirmed=False,evidenceConflict=True)
+        if persist:
+            S.save_wal()
+            S.save_async()
+        return
+    if old>0 and new==old and order.get("priceConfirmed") and not receipt.get("priceConfirmed"):
+        receipt=dict(receipt,avgPx=order.get("avgPx"),priceConfirmed=True)
+    for name in ("oid","clientOrderId","filled","avgPx","priceConfirmed","terminal","quantityConfirmed"):
+        if receipt.get(name) not in (None,""):
+            order[name]=receipt[name]
     # No-send price-band, precision and rejection paths have a definite zero.
-    if receipt.get("terminal") and receipt.get("filled") == 0:
-        order["quantityConfirmed"] = True
+    if receipt.get("uncertain") or receipt.get("quantityConfirmed") is False:
+        order.update(terminal=False,quantityConfirmed=False)
+    elif receipt.get("terminal") and receipt.get("filled")==0:
+        order["quantityConfirmed"]=True
     if not order.get("priceConfirmed"):
         order["avgPx"] = None
     if persist:
@@ -4824,40 +5458,66 @@ async def verify_trade_bill_async(record):
         orders = record.get("closeOrders") or []
         if not sym or not orders:
             return
-        tasks = [V.fetch_order_bill(sym, o["venue"], o) for o in orders if o.get("venue")]
-        bills = await asyncio.gather(*tasks, return_exceptions=True)
-        real_fees = 0.0
-        api_hits = 0
-        for o, bill in zip([o for o in orders if o.get("venue")], bills):
-            if isinstance(bill, dict) and bill.get("source") == "exchange_api":
-                api_hits += 1
-                if finite(bill.get("avgPx")) and bill["avgPx"] > 0:
-                    o["avgPx"] = bill["avgPx"]
-                    o["priceConfirmed"] = True
-                if finite(bill.get("filled")) and bill["filled"] > 0:
-                    o["filled"] = bill["filled"]
-                    o["quantityConfirmed"] = True
-                if finite(bill.get("feeUsd")) is not None:
-                    o["realFeeUsd"] = bill["feeUsd"]
-                    real_fees += float(bill["feeUsd"])
-        if api_hits > 0:
-            # Update fee with exact exchange commission for close legs + entry fee estimate
-            entry_fee = max(0.0, float(record.get("fees") or 0.0) - real_fees) if real_fees > 0 else float(record.get("fees") or 0.0)
-            if real_fees > 0 and record.get("fees") is not None:
-                old_fee = float(record["fees"])
-                # Close fee is roughly half of round-trip fee when entry wasn't 0% maker; use real close fee cleanly
-                new_total_fee = round(real_fees + (0.0 if record.get("track") == "maker" else old_fee * 0.5), 6)
-                diff = new_total_fee - old_fee
-                if finite(record.get("u")) is not None:
-                    record["u"] = round(float(record["u"]) - diff, 6)
-                record["fees"] = new_total_fee
-            record["billSource"] = "exchange_api"
-            record["pnlVerifiedNano"] = int(round(float(record["u"]) * 1_000_000_000)) if finite(record.get("u")) is not None else record.get("pnlVerifiedNano")
-            record["ledgerLastVerifiedAt"] = now_ms()
-            _reconcile_trade_row(record)
-            S.save()
-    except Exception:
-        pass
+        todo=[o for o in orders if o.get("venue") and not (o.get("terminal") and o.get("quantityConfirmed") and o.get("filled")==0)]
+        if not todo:return
+        bills=await asyncio.gather(*(V.fetch_order_bill(sym,o["venue"],o) for o in todo),return_exceptions=True)
+        for o,bill in zip(todo,bills):
+            if not isinstance(bill,dict) or bill.get("source")!="exchange_api":continue
+            fee=finite(bill.get("feeUsd"))
+            q=finite(bill.get("filled"))
+            px=finite(bill.get("avgPx"))
+            if fee is None or not q or q<=0 or not px or px<=0:continue
+            if finite(o.get("filled")) is None or abs(q-float(o["filled"]))>1e-10:continue
+            o.update(realFeeUsd=fee,billQty=q,billPx=px)
+        base=record.setdefault("originalEstimate",dict(fees=record.get("fees"),u=record.get("u")))
+        entry=finite(record.get("entryFeesEstimateU"))
+        complete=(len({o.get("venue") for o in todo})==2 and all(o.get("venue") for o in orders)
+            and all(o.get("terminal") and o.get("quantityConfirmed") and finite(o.get("realFeeUsd")) is not None
+                    and finite(o.get("billQty"))==finite(o.get("filled")) for o in todo))
+        if complete and entry is not None and finite(base.get("u")) is not None and finite(base.get("fees")) is not None:
+            total=round(entry+sum(o["realFeeUsd"] for o in todo),8)
+            net=round(float(base["u"])+float(base["fees"])-total,8)
+            record.update(fees=total,u=net,billSource="close_verified",ledgerLastVerifiedAt=now_ms(),
+                          pnlVerifiedNano=round(net*1e9))
+            if record.get("N"):record["bp"]=round(net*1e4/record["N"],2)
+        elif record.get("billSource") not in ("exchange_api","close_verified"):
+            record["billSource"]="partial"
+        S.save()
+    except Exception as err:
+        log.warning("trade bill: %s",type(err).__name__)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 async def verify_recovery_bill_async(rec):
@@ -4876,17 +5536,23 @@ async def verify_recovery_bill_async(rec):
         real_fees = 0.0
         qty_by_venue = {}
         for o, bill in zip(valid, bills):
-            if isinstance(bill, dict) and bill.get("source") == "exchange_api":
+            if (isinstance(bill,dict) and bill.get("source")=="exchange_api" and finite(bill.get("feeUsd")) is not None
+                    and o.get("terminal") and o.get("quantityConfirmed") and finite(o.get("filled")) is not None
+                    and (finite(bill.get("avgPx")) or 0)>0 and (finite(bill.get("filled")) or 0)>0
+                    and abs(float(bill["filled"])-float(o["filled"]))<=1e-10):
                 api_hits += 1
                 o["filled"] = bill["filled"]
                 o["avgPx"] = bill["avgPx"]
                 o["quantityConfirmed"] = True
                 o["priceConfirmed"] = True
                 o["terminal"] = True
-                o["realFeeUsd"] = bill.get("feeUsd", 0.0)
+                o["realFeeUsd"] = bill["feeUsd"]
         if api_hits > 0:
             all_ok = True
             for o in all_orders:
+                if not o.get("quantityConfirmed") or not o.get("terminal") or finite(o.get("filled")) is None:
+                    all_ok=False
+                    break
                 q = finite(o.get("filled")) or 0.0
                 if q <= 0:
                     continue
@@ -4901,8 +5567,8 @@ async def verify_recovery_bill_async(rec):
                 if finite(o.get("realFeeUsd")) is not None:
                     real_fees += float(o["realFeeUsd"])
                 else:
-                    real_fees += q * px * _infer_order_fee_pct(sym, o) / 100.0
-            if all_ok and not any(abs(v) > Decimal("0.005") for v in qty_by_venue.values()):
+                    all_ok=False
+            if all_ok and not any(abs(v) > Decimal("0.0000000001") for v in qty_by_venue.values()):
                 net = round(cash - real_fees, 8)
                 rec.update(grossU=round(cash, 8), estimatedFees=round(real_fees, 8), u=net,
                            pendingPnl=False, billSource="exchange_api")
@@ -4934,19 +5600,37 @@ def entry_order_fee(sym, vid, maker):
 
 
 async def resolve_entry_intent():
+    _arc_retry(S.entryIntent)
+    # Recheck Arcus history after probing positions, never before.
     intent = S.entryIntent
     if not intent:
+        return
+    if intent.get("notSent"):
+        S.entryIntent=None
+        if not await _guard_write():
+            S.entryIntent=intent
+            intent["nextRetryAt"]=now_ms()+5000
+        return
+    if await _guard_already_booked(intent):
+        return
+    if intent.get("baseId"):
+        try:
+            await _guard_finish_add(intent)
+        except Exception:
+            _guard_defer(intent, "追加回执或持仓待核对")
         return
     await recover_entry(intent["sym"], intent["pk"], intent["a"], intent["b"],
                         intent["preA"], intent["preB"], intent["buyA"], intent["qty"],
                         intent.get("reason") or "恢复中断的开仓")
+    if S.entryIntent is intent:
+        await _guard_audit_refresh(intent)
 
 
 async def _handoff_single_leg(sym, va, vb, vid, rem, intent, reason):
-    if abs(rem) < 1e-4:
+    if not math.isfinite(rem) or rem == 0:
         return None
     buy = (rem > 0)
-    qty_sl = round(abs(rem), 6)
+    qty_sl = abs(rem)
     entry_px = 0.0
     for o in (intent or {}).get("opening", []):
         if o.get("venue") == vid:
@@ -4963,6 +5647,10 @@ async def _handoff_single_leg(sym, va, vb, vid, rem, intent, reason):
         except Exception:
             pass
     epx = round(entry_px, 6) if entry_px > 0 else 0.0
+    started=time.time()
+    seen_at=(intent or {}).get("exposureSince",{}).get(vid)
+    if isinstance(seen_at,(float,int)) and 0<seen_at<=started:
+        started=seen_at
     sl_entry = {
         "id": (intent or {}).get("id") or f"sl-{int(time.time() * 1000)}",
         "sym": sym,
@@ -4970,7 +5658,7 @@ async def _handoff_single_leg(sym, va, vb, vid, rem, intent, reason):
         "buy": buy,
         "qty": qty_sl,
         "entry_px": epx,
-        "opened_at": time.time(),
+        "opened_at": started,
         "tp_bp": 4.0,
         "sl_bp": -15.0,
         "max_sec": 180,
@@ -4986,24 +5674,20 @@ async def _handoff_single_leg(sym, va, vb, vid, rem, intent, reason):
 def _finalize_single_leg_recovery(sl, sym, vid, close_buy=None, close_qty=None, res=None, ref_px=None):
     """Ensure S.recoveries record is always marked closed/flatVerified and settled via exchange API."""
     rec_match = next(
-        (r for r in reversed(S.recoveries) if r.get("id") == sl.get("id") or (r.get("sym") == sym and r.get("phase") != "closed")),
+        (r for r in reversed(S.recoveries) if sl.get("id") and r.get("id") == sl["id"]),
         None,
     )
     if rec_match is None:
         return
-    if close_buy is not None and close_qty is not None and close_qty > 0:
-        px_val = finite((res or {}).get("avgPx")) or finite(ref_px)
-        close_ord = dict(
-            venue=vid, isBuy=close_buy, requestedQty=close_qty,
-            filled=finite((res or {}).get("filled")) or close_qty,
-            avgPx=px_val,
-            quantityConfirmed=True, priceConfirmed=bool(px_val and px_val > 0),
-            terminal=True, oid=(res or {}).get("oid"), clientOrderId=(res or {}).get("clientOrderId"),
-            feePct=entry_order_fee(sym, vid, False),
-        )
-        rec_match.setdefault("closing", []).append(close_ord)
-    elif not rec_match.get("closing") and sl.get("_last_close_ord"):
-        rec_match.setdefault("closing", []).append(sl["_last_close_ord"])
+    rec_match.setdefault("closing", []).extend(sl.get("exitEvidence", []))
+    if any(other is not sl and other.get("id")==sl.get("id") for other in S.single_legs):
+        rec_match.update(phase="guarding",flatVerified=False,pendingPnl=True)
+        rec_match.pop("resolvedAt",None)
+        return
+    if not rec_match.get("closing"):
+        rec_match.update(flatVerified=True, phase="flat_pending_bill", resolvedAt=now_ms(), pendingPnL=True)
+        S.note("err", f"{sym} 仓位为空，未取得减仓成交记录，账单待核")
+        return
     rec_match["flatVerified"] = True
     rec_match["phase"] = "closed"
     rec_match["resolvedAt"] = now_ms()
@@ -5016,6 +5700,7 @@ _SL_GUARD_LOCK = asyncio.Lock()
 
 
 async def manage_single_legs():
+    if getattr(S,"_quarantine",False): return
     sls = getattr(S, "single_legs", None)
     if not sls:
         return
@@ -5052,22 +5737,40 @@ async def _manage_single_legs_inner():
                 actual_pos, _ = await V.read_pos_pair(sym, vid, vid)
                 sl["_cached_pos"] = float(actual_pos)
             except Exception:
-                if sl.get("_cached_pos") is None:
-                    continue
-        actual_pos = float(sl.get("_cached_pos") or 0.0)
-        if abs(actual_pos) < 1e-4:
+                sl.pop("_cached_pos", None)
+                continue
+        # The cached position is the venue total. Only the verified surplus belongs to this guard.
+        actual_pos = _guard_extra(sl, float(sl.get("_cached_pos") or 0.0), S.positions)
+        if not _guard_remaining(sl, actual_pos, S.positions):
+            _guard_notice(sym, vid, "单腿与登记仓位冲突")
+            continue
+        if sl.get("pendingExit"):
+            if not need_pos_sync:
+                continue
+            pending = sl["pendingExit"]
+            if not pending.get("terminal"):
+                try:
+                    _guard_exit_merge(pending, await V.close_order_status(sym, vid, pending))
+                except Exception:
+                    _guard_notice(sym, vid, "减仓查单未完成")
+            if not _guard_exit_match(sl, actual_pos):
+                _guard_notice(sym, vid, "减仓回执或仓位待核对，未重复发单")
+                continue
+            changed = True
+        if actual_pos == 0:
             if sl in S.single_legs:
                 S.single_legs.remove(sl)
                 changed = True
             _finalize_single_leg_recovery(sl, sym, vid)
-            S.note("sys", f"{sym} 单腿已归零清理并回写账单")
+            S.note("sys", f"{sym} {vid} 侧余仓已归零并登记")
             continue
         if not top or top[0] <= 0 or top[1] <= 0:
             continue
         actual_long = (actual_pos > 0)
-        close_qty = round(abs(actual_pos), 4) if abs(actual_pos) >= 1e-4 else round(abs(actual_pos), 6)
-        if close_qty <= 0:
-            close_qty = round(abs(actual_pos), 6)
+        close_qty = _guard_exit_amount(V, sym, vid, actual_pos)
+        if not close_qty or close_qty > abs(actual_pos):
+            _guard_notice(sym, vid, "差额小于数量精度，禁止扩大减仓量")
+            continue
         bid, ask = float(top[0]), float(top[1])
         entry_px = float(sl.get("entry_px") or 0.0)
         if entry_px <= 0:
@@ -5099,13 +5802,21 @@ async def _manage_single_legs_inner():
         trail_hit = armed and (pnl_bp <= trail_bp)
         sl_hit = (not armed) and (pnl_bp <= sl_bp)
         to_hit = (not armed) and (age >= max_sec)
-        if not (trail_hit or sl_hit or to_hit):
+        account_exit=getattr(S,"loss",{}).get("flatten18")=="pending"
+        if account_exit and not B.fresh(sym,vid,now_ms()):
+            await V.refresh_one_book(sym,vid)
+            if not B.fresh(sym,vid,now_ms()):continue
+            bid,ask,_=B.top(sym,vid)
+        if not (account_exit or trail_hit or sl_hit or to_hit):
             continue
         if now - float(sl.get("_last_try", 0.0)) < 2.0:
             continue
         sl["_last_try"] = now
         retries = int(sl.get("retries", 0))
-        if trail_hit:
+        if account_exit:
+            slip=min(35.0+retries*15.0,120.0)
+            S.note("err",f"{sym} 账户止损单腿全平")
+        elif trail_hit:
             slip = min(25.0 + retries * 15.0, 90.0)
             S.note("sys", f"🎯{sym} 单腿全仓追踪止盈触发 (+{pnl_bp:.1f}bp / 峰值+{peak_bp:.1f}bp)")
         elif sl_hit:
@@ -5117,27 +5828,44 @@ async def _manage_single_legs_inner():
         close_buy = not actual_long
         ref_px = ask if close_buy else bid
         try:
-            res = await V.order(sym, vid, close_qty, close_buy, ref_px, slip, True, pre_pos=actual_pos)
-            px_val = finite((res or {}).get("avgPx")) or finite(ref_px)
-            sl["_last_close_ord"] = dict(
-                venue=vid, isBuy=close_buy, requestedQty=close_qty,
-                filled=finite((res or {}).get("filled")) or close_qty,
-                avgPx=px_val, quantityConfirmed=True, priceConfirmed=bool(px_val and px_val > 0),
-                terminal=True, oid=(res or {}).get("oid"), clientOrderId=(res or {}).get("clientOrderId"),
-                feePct=entry_order_fee(sym, vid, False),
-            )
+            fresh_total, _ = await V.read_pos_pair(sym, vid, vid)
+            fresh_pos = _guard_extra(sl, fresh_total, S.positions)
+            if fresh_pos != actual_pos or not _guard_remaining(sl, fresh_pos, S.positions):
+                sl.pop("_cached_pos", None)
+                continue
+            pending_exit = dict(venue=vid, requestedQty=close_qty, isBuy=close_buy,
+                                     before=fresh_pos, terminal=False, quantityConfirmed=False,
+                                     feePct=entry_order_fee(sym, vid, False))
+            if vid=="lt":
+                pending_exit["clientOrderId"]=secrets.randbelow((1 << 40)-1)+1
+            if not await _guard_prepare_exit(sl,pending_exit):
+                _guard_notice(sym,vid,"减仓记录尚未确认，未发单")
+                continue
+            changed = True
+            kwargs={"client_order_id":pending_exit["clientOrderId"]} if vid=="lt" else {}
+            res = await V.order(sym, vid, close_qty, close_buy, ref_px, slip, True, pre_pos=fresh_total, **kwargs)
+            _guard_exit_merge(sl["pendingExit"], res)
+            S.save()
             pa_after, _ = await V.read_pos_pair(sym, vid, vid)
             sl["_cached_pos"] = float(pa_after)
             sl["_last_chk"] = time.time()
-            if abs(pa_after) < 1e-4:
+            pa_after = _guard_extra(sl, pa_after, S.positions)
+            if not _guard_remaining(sl, pa_after, S.positions):
+                _guard_notice(sym, vid, "单腿减仓后数量或方向冲突")
+                continue
+            if not _guard_exit_match(sl, pa_after):
+                _guard_notice(sym, vid, "减仓回执或仓位待核对，未重复发单")
+                continue
+            # Verify the remaining surplus, not the venue total.
+            if pa_after == 0:
                 if sl in S.single_legs:
                     S.single_legs.remove(sl)
                 _finalize_single_leg_recovery(sl, sym, vid, close_buy, close_qty, res, ref_px)
-                S.note("sys", f"{sym} 单腿已归零清理并回写账单")
+                S.note("sys", f"{sym} {vid} 侧余仓已归零并登记")
                 changed = True
             else:
                 sl["retries"] = retries + 1
-                sl["qty"] = round(abs(pa_after), 6)
+                sl["qty"] = abs(pa_after)
                 changed = True
         except Exception as err:
             rcnt = retries + 1
@@ -5147,6 +5875,51 @@ async def _manage_single_legs_inner():
     if changed:
         S.save()
 
+
+def _guard_pending_watch():
+    it=S.entryIntent
+    if not it:return None
+    sym=it.get("sym")
+    if not sym:return None
+    now=now_ms()
+    details=[]
+    for side in ("a","b"):
+        vid=it.get(side)
+        if vid not in ("arcus","lt","aster","edgex","bp","ondo"):continue
+        start=finite(it.get("pre"+side.upper()))
+        if start is None or not wallet_snapshot_fresh(venue_wallet(vid)):
+            details.append(vid+" 仓位待刷新")
+            continue
+        q=cached_pos(sym,vid)-start
+        if not math.isfinite(q):
+            details.append(vid+" 仓位无效")
+            continue
+        if abs(q)<=1e-10:continue
+        label=vid+(" 新增多 " if q>0 else " 新增空 ")+str(round(abs(q),10))
+        if not start and not it.get("baseId"):
+            px=finite((WAL[venue_wallet(vid)]["pos"].get(sym) or {}).get("entry"))
+            if px and px>0 and B.fresh(sym,vid,now):
+                bid,ask,_=B.top(sym,vid)
+                mark=finite(bid if q>0 else ask)
+                if mark and mark>0 and (mark/px-1)*(1 if q>0 else -1)*10000<=-15:
+                    label+=" 已达止损参考线"
+            else:label+=" 均价或行情待核"
+        details.append(label)
+    if not details:return None
+    return " / ".join(details)+" ｜ 订单未完全核实，禁止新开仓"
+
+async def _guard_pending_loop():
+    # Independent of tick, order RPC and the single-leg exit worker. No trading or REST calls.
+    while True:
+        it=S.entryIntent
+        try:
+            if it and (it.get("phase")=="recovery" or now_ms()-(it.get("t") or now_ms())>=3000):
+                warning=_guard_pending_watch()
+                if warning:
+                    _guard_notice(it["sym"],"风险核对",warning)
+        except Exception as e:
+            log.warning("pending position monitor: %s",type(e).__name__)
+        await asyncio.sleep(.5)
 
 async def single_leg_guard_loop():
     """v8.9.4 Independent 200ms single-leg SL/TP guard (never starved by slow venue opens in engine())."""
@@ -5162,6 +5935,95 @@ async def single_leg_guard_loop():
             await asyncio.sleep(0.50)
 
 
+async def _guard_unconfirmed(it,pa,pb):
+    """Dedicated bot accounts only. No inference about any order's terminal state."""
+    sym,a,b=it["sym"],it["a"],it["b"]
+    labels={"arcus":"Arcus","lt":"LT","aster":"Aster","edgex":"EdgeX","bp":"BP","ondo":"Ondo"}
+    epoch=getattr(S,"mode_epoch",0)
+    def eligible():
+        return (S.entryIntent is it and it.get("phase")=="recovery" and it.get("id")
+                and (S.mode=="live" or getattr(S,"loss",{}).get("flatten18")=="pending") and not getattr(S,"_quarantine",False)
+                and getattr(S,"mode_epoch",0)==epoch and not it.get("baseId")
+                and not it.get("notSent") and not S.single_legs
+                and not any(p.get("sym")==sym for p in S.positions)
+                and a in labels and b in labels and a!=b
+                and type(it.get("buyA")) is bool and all(_guard_number(it.get(k)) and it[k]==0 for k in ("preA","preB")))
+    if not eligible() or not all(_guard_number(q) for q in (pa,pb)) or bool(pa)==bool(pb):return
+    vid,x=(a,pa) if pa else (b,pb)
+    if (x>0)!=((vid==a)==it["buyA"]):return "实际仓位方向冲突，禁止减仓"
+    def consistent():
+        if not _guard_number(it.get("qty")) or not 0<abs(x)<=it["qty"]:return False
+        if not it.get("opening"):return False
+        for o in it["opening"]:
+            if (o.get("venue") not in (a,b) or o.get("evidenceConflict") or o.get("notSent")
+                or o.get("isBuy") is not ((o["venue"]==a)==it["buyA"])
+                or not _guard_number(o.get("requestedQty")) or not 0<o["requestedQty"]<=it["qty"]):return False
+            if o["venue"]!=vid and o.get("filled"):return False
+        opens=[o for o in it["opening"] if o["venue"]==vid]
+        if len(opens)!=1:return False
+        src=opens[0]
+        if src.get("terminal") and src.get("quantityConfirmed") and not src.get("filled"):return False
+        last=None
+        for c in it["closing"]:
+            if (not c.get("fallback17") or c.get("venue")!=vid or c.get("isBuy") is not (x<0)
+                or not c.get("terminal") or not c.get("quantityConfirmed") or c.get("evidenceConflict")
+                or not _guard_number(c.get("filled")) or not 0<=c["filled"]<=c["requestedQty"]<=abs(c["before"])
+                or (last is not None and abs(c["before"]-last)>1e-9)):return False
+            last=c["before"]+(c["filled"] if x<0 else -c["filled"])
+        if last is not None and abs(last-x)>1e-9:return False
+        original=abs(it["closing"][0]["before"]) if it["closing"] else abs(x)
+        if src.get("terminal") and src.get("quantityConfirmed") and abs(src["filled"]-original)>1e-9:return False
+        return original<=src["requestedQty"] and len(it["closing"])<4
+    if not consistent():return "单腿归属、数量或前次减仓待核对，禁止重复发单"
+    def quote(prepared=False):
+        if not eligible() or (not prepared and not consistent()):return
+        if not all(wallet_snapshot_fresh(v) for v in (a,b)):return
+        if (cached_pos(sym,a),cached_pos(sym,b))!=(pa,pb):return
+        pos=WAL[vid]["pos"].get(sym) or {}
+        px=finite(pos.get("entry"))
+        if not px or px<=0 or not B.fresh(sym,vid,now_ms()):return
+        bid,ask,stamp=B.top(sym,vid)
+        if not (finite(bid) and finite(ask) and 0<bid<=ask and 0<=now_ms()-stamp<=2000):return
+        ref=bid if x>0 else ask
+        return px,ref,(ref/px-1)*10000*(1 if x>0 else -1)
+    first=quote()
+    if not first:return "实际仓位、持仓均价或盘口过期，等待有效快照"
+    since=it.get("exposureSince",{}).get(vid)
+    if not _guard_number(since) or not 0<since<=time.time():return "等待首次仓位时间确认"
+    def hit(r):return getattr(S,"loss",{}).get("flatten18")=="pending" or r[2]<=-15 or time.time()-since>=180
+    if not hit(first):return "按仓位监控中，止损 -15 bp 或超时 180 秒，订单仍待核"
+    if await open_order_issues((labels[a],labels[b])):return "存在挂单或挂单查询失败，禁止盲目减仓"
+    await asyncio.sleep(.35)
+    if not eligible():return "交易状态变化，禁止减仓"
+    check=await asyncio.wait_for(V.read_pos_pair(sym,a,b),4.)
+    if tuple(check)!=(pa,pb):return "两侧仓位变化，已取消本次减仓计划"
+    if await open_order_issues((labels[a],labels[b])):return "复核时存在挂单或查询失败"
+    check=await asyncio.wait_for(V.read_pos_pair(sym,a,b),4.)
+    final=quote()
+    if tuple(check)!=(pa,pb) or not final or first[0]!=final[0] or not hit(final):return "复核时仓位、均价或止损条件变化"
+    qty=_guard_exit_amount(V,sym,vid,x)
+    if not qty or qty>abs(x):return "可减仓量不足，禁止向上取整"
+    fee=entry_order_fee(sym,vid,False)
+    close=entry_order_intent(it,"closing",vid,qty,x<0,"IOC",persist=False)
+    close.update(fallback17=True,before=x,feePct=fee)
+    if not await _guard_write():
+        return "减仓日志未确认，未发单，需核对记录"
+    current=quote(True)
+    if not current or not hit(current) or current[0]!=first[0] or it["closing"][-1] is not close:
+        save_order_evidence(close,fill_receipt(qty,0,None,True,notSent=True),persist=False)
+        await _guard_write()
+        return "提交前状态变化，未发单"
+    kw={"client_order_id":close["clientOrderId"]} if vid=="lt" else {}
+    S.note("err",f"{sym}/{vid} 回执缺失，仓位核验后只减仓 {qty}，原委托继续待核")
+    result=await V.order(sym,vid,qty,x<0,current[1],35.,True,pre_pos=x,**kw)
+    if _guard_add_receipt(close,result):
+        save_order_evidence(close,result,persist=False)
+    if not await _guard_write():return "减仓回执未持久保存，等待核查"
+    after=await asyncio.wait_for(V.read_pos_pair(sym,a,b),4.)
+    if tuple(after)==(0.,0.):return "复查双侧空仓，原订单待核，继续锁定新开仓"
+    return "减仓已提交，回执与剩余仓位待核对"
+
+
 async def recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, reason):
     intent = S.entryIntent
     first_pass = intent.get("phase") != "recovery"
@@ -5173,24 +6035,70 @@ async def recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, reason):
     try:
         for delay in ((0.25, 0.75, 1.5, 2.0) if first_pass else (0,)):
             await asyncio.sleep(delay)
-            for order in intent["opening"] + intent["closing"]:
-                if (order.get("terminal") and order.get("quantityConfirmed")
-                        and (not order.get("filled") or order.get("priceConfirmed"))):
-                    continue
-                observed = await V.close_order_status(sym, order["venue"], order)
-                if observed:
+            pending=[o for o in intent["opening"]+intent["closing"] if not
+                (o.get("terminal") and o.get("quantityConfirmed") and (not o.get("filled") or o.get("priceConfirmed")))]
+            async def lookup(o):
+                try:
+                    return await asyncio.wait_for(V.close_order_status(sym,o["venue"],dict(o)),2.5)
+                except Exception:
+                    return None
+            async def positions():
+                p,q=await asyncio.wait_for(V.read_pos_pair(sym,va,vb),4.)
+                if not all(type(x) in (float,int) and math.isfinite(x) for x in (p,q)):
+                    raise ValueError("invalid position")
+                if S.entryIntent is intent and not intent.get("baseId") and pa0==pb0==0 and not intent["closing"]:
+                    for v,x in ((va,p),(vb,q)):
+                        if x and any(o.get("venue")==v and o.get("isBuy") is (x>0) for o in intent["opening"]):
+                            intent.setdefault("exposureSince",{}).setdefault(v,time.time())
+                return p,q
+            batch=await asyncio.gather(positions(),*(lookup(o) for o in pending),return_exceptions=True)
+            if S.entryIntent is not intent:return
+            for order,observed in zip(pending,batch[1:]):
+                if isinstance(observed,dict):
                     save_order_evidence(order, merge_order_receipt(order, observed))
-            pa, pb = await V.read_pos_pair(sym, va, vb)
+            if isinstance(batch[0],BaseException):
+                _guard_defer(intent,"持仓查询超时或无效，禁止追加，单腿保护未接管")
+                return
+            pa,pb=batch[0]
+            if pending and all(o.get("terminal") and o.get("quantityConfirmed") for o in pending):
+                # A concurrent snapshot may predate the final fill.
+                pa,pb=await positions()
+                if S.entryIntent is not intent:return
             flat = (pa == pa0 and pb == pb0)
             complete = all(r.get("terminal") and r.get("quantityConfirmed")
                            for r in intent["opening"] + intent["closing"])
             balanced = True
+            # Do not re-start the protection clock after an order lookup delay.
+            if not intent.get("baseId") and pa0==pb0==0 and not intent["closing"]:
+                for venue,delta in ((va,pa),(vb,pb)):
+                    seen=intent.setdefault("exposureSince",{})
+                    if not delta:
+                        seen.pop(venue,None)
+                    elif any(o.get("venue")==venue and o.get("isBuy") is (delta>0) for o in intent["opening"]):
+                        seen.setdefault(venue,time.time())
+            if not complete or not _guard_delta(intent, va, vb, pa-pa0, pb-pb0):
+                if not complete and (getattr(S,"mode",None)=="live" or getattr(S,"loss",{}).get("flatten18")=="pending") and bool(pa)!=bool(pb):
+                    try:
+                        outcome=await _guard_unconfirmed(intent,pa,pb)
+                    except Exception as e:
+                        outcome="仓位保护复核异常 "+type(e).__name__+"，请核查挂单与余额"
+                    if S.entryIntent is not intent:return
+                    if outcome:
+                        _guard_defer(intent,outcome)
+                        if not intent["closing"]:
+                            intent["nextRetryAt"]=now_ms()+1000
+                        return
+                if first_pass and delay < 2.0:
+                    continue
+                unresolved=[str(o.get("venue"))+(" 缺订单标识" if not(o.get("oid") or o.get("clientOrderId")) else " 成交量或终态未确认") for o in intent["opening"]+intent["closing"] if not (o.get("terminal") and o.get("quantityConfirmed"))]
+                _guard_defer(intent, (" / ".join(unresolved) or "成交与实际仓位差额不符")+"，尚未接管单腿保护")
+                return
             if flat and complete and balanced:
                 break
-            remaining_a = round(pa - pa0, 8)
-            remaining_b = round(pb - pb0, 8)
+            remaining_a = pa - pa0
+            remaining_b = pb - pb0
             remaining = [(va, remaining_a), (vb, remaining_b)]
-            exposed = [(vid, rem) for vid, rem in remaining if abs(rem) >= 1e-4]
+            exposed = [(vid, rem) for vid, rem in remaining if rem != 0]
             if len(exposed) == 1:
                 vid, rem = exposed[0]
                 await _handoff_single_leg(sym, va, vb, vid, rem, intent, reason)
@@ -5210,12 +6118,31 @@ async def recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, reason):
                         continue
                     buy = (rem < 0)
                     ref = top[1] if buy else top[0]
-                    close = entry_order_intent(intent, "closing", vid, abs(rem), buy, "IOC")
-                    result = await V.order(sym, vid, abs(rem), buy, ref, 35.0, True,
-                                           pre_pos=(pa if vid == va else pb))
-                    save_order_evidence(close, result)
+                    amount=_guard_exit_amount(V,sym,vid,rem)
+                    if not amount or amount>abs(rem):
+                        S.note("err",f"{sym} {vid} 余量低于可减仓步长，保留待核")
+                        continue
+                    if S.entryIntent is not intent:
+                        return
+                    close = entry_order_intent(intent, "closing", vid, amount, buy, "IOC",persist=False)
+                    if not await _guard_write():
+                        intent["closing"].pop()
+                        _guard_defer(intent,"回补日志写入失败，未提交本次减仓")
+                        return
+                    if S.entryIntent is not intent:
+                        return
+                    kwargs={"client_order_id":close["clientOrderId"]} if vid=="lt" else {}
+                    result = await V.order(sym, vid, amount, buy, ref, 35.0, True,
+                                           pre_pos=(pa if vid == va else pb), **kwargs)
+                    save_order_evidence(close, result,persist=False)
+                    if not await _guard_write():
+                        _guard_defer(intent,"回补回执写入失败，暂停后续提交")
+                        return
                 pa, pb = await V.read_pos_pair(sym, va, vb)
-                exposed2 = [(vid, rem) for vid, rem in ((va, round(pa - pa0, 8)), (vb, round(pb - pb0, 8))) if abs(rem) >= 1e-4]
+                if not _guard_delta(intent, va, vb, pa-pa0, pb-pb0):
+                    _guard_defer(intent, "减仓回执与仓位尚未核实")
+                    return
+                exposed2 = [(vid, rem) for vid, rem in ((va, pa-pa0), (vb, pb-pb0)) if rem != 0]
                 if exposed2:
                     for vid, rem in exposed2:
                         await _handoff_single_leg(sym, va, vb, vid, rem, intent, reason)
@@ -5233,8 +6160,11 @@ async def recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, reason):
                 if flat and complete:
                     break
         pa, pb = await V.read_pos_pair(sym, va, vb)
-        intent.update(lastPositions={va: pa, vb: pb}, flatVerified=(abs(pa - pa0) < 1e-4 and abs(pb - pb0) < 1e-4))
-        if abs(pa - pa0) < 1e-4 and abs(pb - pb0) < 1e-4:
+        if not _guard_delta(intent, va, vb, pa-pa0, pb-pb0):
+            _guard_defer(intent, "最终仓位与成交记录不符")
+            return
+        intent.update(lastPositions={va: pa, vb: pb}, flatVerified=(pa == pa0 and pb == pb0))
+        if pa == pa0 and pb == pb0:
             intent.update(lastPositions={va: pa, vb: pb}, flatVerified=True, resolvedAt=now_ms(), phase="closed")
             has_any_fill = any((finite(o.get("filled")) or 0.0) > 0 for o in (intent.get("opening") or []) + (intent.get("closing") or []))
             if has_any_fill:
@@ -5249,13 +6179,15 @@ async def recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, reason):
             S.entryIntent = None
             S.save()
         else:
-            for vid, rem in ((va, round(pa - pa0, 8)), (vb, round(pb - pb0, 8))):
-                if abs(rem) >= 1e-4:
+            for vid, rem in ((va, pa-pa0), (vb, pb-pb0)):
+                if rem != 0:
                     await _handoff_single_leg(sym, va, vb, vid, rem, intent, reason)
             S.entryIntent = None
             S.save()
     except Exception as err:
         S.note("err", f"{sym} 开仓核对异常: {type(err).__name__}: {err}")
+        intent["nextRetryAt"] = now_ms() + 5000
+        S.save_wal()
         S.save()
 
 async def resume_after_flat_recovery(sym, stop_epoch):
@@ -5266,7 +6198,7 @@ async def resume_after_flat_recovery(sym, stop_epoch):
     if not await V.reconcile_startup(accounts):
         return
     blocked, reason = loss_blocked()
-    if S.mode != "stopped" or S.alert != owned_alert or getattr(S, "mode_epoch", 0) != stop_epoch:
+    if getattr(S,"_quarantine",False) or S.mode != "stopped" or S.alert != owned_alert or getattr(S, "mode_epoch", 0) != stop_epoch:
         return
     if blocked:
         S.alert = f"{sym} 回补归零；{reason}"
@@ -5432,10 +6364,934 @@ def inverted_reason(regular_reason, regular_floor, half, quote, profit_reason="�
     return None, None
 
 
+"""Additional checks used by the candidate. All book sizes are base quantities."""
+import math
+
+# Before new exposure, the checks below never widen order limits.
+_GUARD_AGE_MS = 250
+_GUARD_SKEW_MS = 220
+_GUARD_DEPTH = 1.25
+
+
+def _guard_size(n, pieces, qty, minimum):
+    return (all(math.isfinite(v) and v > 0 for v in (n, pieces, qty))
+            and math.isfinite(minimum) and minimum >= 0
+            and n / pieces >= 25.0 and qty >= minimum)
+
+
+def _guard_depth(book, buy, limit, qty, now, passive=False):
+    """A passive first order needs a valid book but consumes no taker depth."""
+    try:
+        age = now - book["t"]
+        px = float(limit)
+        b, a = float(book["bids"][0][0]), float(book["asks"][0][0])
+        if not (0 <= age <= _GUARD_AGE_MS and 0 < b < a and px > 0 and qty > 0
+                and all(math.isfinite(v) for v in (b, a, px, qty))):
+            return False
+        if passive:
+            return px < a if buy else px > b
+        result=_native.depth(book["asks" if buy else "bids"],buy,px,_GUARD_DEPTH*qty)
+        if result is not None:
+            return result
+        available, prev = 0.0, None
+        for price, size in book["asks" if buy else "bids"]:
+            price, size = float(price), float(size)
+            if not (math.isfinite(price) and math.isfinite(size) and price > 0 and size >= 0):
+                return False
+            if prev is not None and (price <= prev if buy else price >= prev):
+                return False
+            if (price > px if buy else price < px):
+                break
+            available += size
+            if available >= _GUARD_DEPTH * qty:
+                return True
+            prev = price
+    except (IndexError, KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return False
+
+
+def _guard_pair(sym, leg1, leg2, buy1, qty, lim1, lim2, maker):
+    if maker and leg1=="arcus":
+        return False
+    try:
+        b1, b2 = B.get(sym, leg1), B.get(sym, leg2)
+        t = now_ms()
+        return (not _guard_blocked(t,leg1,leg2,getattr(S,"recoveries",[]))
+                and abs(b1["t"] - b2["t"]) <= _GUARD_SKEW_MS
+                and _guard_liquid(b2, not buy1, lim2, qty, t)
+                and _guard_liquid(b1, buy1, lim1, qty, t, maker)
+                and (not maker or leg2!="lt" or _guard_lt_stable(sym,b2,t)))
+    except (TypeError, ValueError, KeyError, IndexError, OverflowError):
+        return False
+
+
+def _guard_entry(owned_intent=None):
+    if S.entryIntent is not owned_intent or S.single_legs:
+        return False
+    owned = {}
+    for pos in S.positions:
+        if pos.get("closing") or pos.get("reconcileRequired") or pos.get("entryAuditRequired"):
+            return False
+        q = float(pos["qty"]) * (1 if pos["dir"] == "L" else -1)
+        for venue, expected in ((pos["a"], q), (pos["b"], -q)):
+            key = (pos["sym"], venue)
+            if key in owned or not math.isclose(cached_pos(*key), expected, rel_tol=0, abs_tol=1e-10):
+                return False
+            owned[key] = expected
+    return all((s, v) in owned for s, v, q in any_open_positions() if q)
+
+
+def _guard_final(order, receipt):
+    """Do not treat a missing fill as zero, even when the transport has returned."""
+    if not isinstance(receipt, dict) or receipt.get("uncertain"):
+        return False
+    q = finite(receipt.get("filled"))
+    return q is not None and _native.final_check(q, order["requestedQty"],
+        finite(receipt.get("avgPx")) or 0.,receipt.get("terminal"),order.get("terminal"),
+        order.get("quantityConfirmed"),receipt.get("ok"),order.get("priceConfirmed"))
+
+
+def _guard_remaining(sl, actual, positions):
+    # Never infer authority over an existing paired position from the account total.
+    if any(p["sym"] == sl["sym"] and sl["vid"] in (p["a"], p["b"]) for p in positions
+           if not sl.get("baseId") or p.get("id") != sl["baseId"]):
+        return False
+    return (math.isfinite(actual) and (actual == 0 or
+            ((actual > 0) == bool(sl["buy"]) and abs(actual) <= float(sl["qty"]) + 1e-10)))
+
+
+def _guard_defer(intent, reason):
+    intent.update(flatVerified=False, phase="recovery", nextRetryAt=now_ms() + 5000)
+    if intent.get("pendingCheck") != reason:
+        S.note("err", f"{intent['sym']} {reason}，保留订单记录，暂停新开仓")
+    intent["pendingCheck"] = reason
+    S.save_wal()
+    S.save()
+
+
+def _guard_delta(intent, va, vb, da, db):
+    # All fills must be terminal and the signed quantities must explain both balances.
+    net = {va: 0.0, vb: 0.0}
+    for order in intent["opening"] + intent["closing"]:
+        q = finite(order.get("filled"))
+        if (not order.get("terminal") or not order.get("quantityConfirmed")
+                or q is None or not 0 <= q <= order["requestedQty"]
+                or order["venue"] not in net):
+            return False
+        net[order["venue"]] += q if order["isBuy"] else -q
+    return abs(net[va] - da) <= 1e-9 and abs(net[vb] - db) <= 1e-9
+
+
+def _guard_ondo_positions(status, data):
+    if status != 200 or not isinstance(data, dict) or not data.get("success"):
+        raise ValueError("Ondo position request failed")
+    rows = data.get("result")
+    if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+        raise ValueError("Ondo position response incomplete")
+    return rows
+
+
+_guard_notices = {}
+
+
+def _guard_notice(sym, vid, why):
+    key = (sym, vid, ("止损" if "止损参考线" in why else "待核") if vid=="风险核对" else why)
+    t = now_ms()
+    if t - _guard_notices.get(key, 0) >= 60000:
+        _guard_notices[key] = t
+        S.note("err", f"{sym}/{vid} {why}")
+
+
+def _guard_resting(sym, leg2, buy, limit, qty):
+    try:
+        t = now_ms()
+        book = B.get(sym,leg2)
+        return (not _guard_event(t) and _guard_liquid(book,buy,limit,qty,t)
+                and (leg2!="lt" or _guard_lt_stable(sym,book,t)))
+    except (ValueError, KeyError, TypeError, IndexError, OverflowError):
+        return False
+
+
+def _guard_exit_merge(order, receipt):
+    if not _guard_add_receipt(order,receipt):
+        return
+    if (order.get("clientOrderId") is not None and receipt.get("clientOrderId") is not None
+            and str(order["clientOrderId"]) != str(receipt["clientOrderId"])):
+        return
+    for k in ("oid", "clientOrderId"):
+        if receipt.get(k) is not None:
+            order[k] = receipt[k]
+    q = finite(receipt.get("filled"))
+    if (q is None or not 0 <= q <= order["requestedQty"] or receipt.get("uncertain")
+            or not receipt.get("terminal") or not receipt.get("quantityConfirmed")):
+        return
+    px = finite(receipt.get("avgPx"))
+    order.update(terminal=True, quantityConfirmed=True, filled=q,
+                 avgPx=px if q and px and px > 0 else None,
+                 priceConfirmed=bool(q and px and px > 0 and receipt.get("priceConfirmed")))
+
+
+def _guard_exit_match(sl, actual):
+    order = sl["pendingExit"]
+    if not order.get("terminal") or not order.get("quantityConfirmed"):
+        return False
+    q = order.get("filled")
+    if (not _guard_number(q) or not _guard_number(order.get("before"))
+            or not _guard_number(order.get("requestedQty"))
+            or not 0 <= q <= order["requestedQty"] <= abs(order["before"])
+            or order.get("isBuy") is not (order["before"]<0)
+            or order.get("venue") != sl.get("vid",order.get("venue"))):
+        return False
+    expected = order["before"] + (q if order["isBuy"] else -q)
+    if abs(expected - actual) > 1e-9 or not math.isfinite(actual):
+        return False
+    if q:
+        sl.setdefault("exitEvidence", []).append(dict(order))
+    sl.pop("pendingExit")
+    sl["qty"] = abs(actual)
+    return True
+
+
+async def _guard_prepare_exit(sl,order):
+    """Only submit a reduction after a confirmed snapshot with the pending exit."""
+    if (S.entryIntent is not None or sl.get("pendingExit") is not None
+            or not any(v is sl for v in S.single_legs)
+            or order["venue"]!=sl["vid"] or order["isBuy"] is sl["buy"]
+            or order["isBuy"] is not (order["before"]<0)
+            or not 0<order["requestedQty"]<=abs(order["before"])<=sl["qty"]+1e-10):
+        return False
+    sl["pendingExit"]=order
+    try:
+        ok=await S.flush_entry_state()
+    except Exception:
+        ok=False
+    if (ok and S.entryIntent is None and sl.get("pendingExit") is order
+            and any(v is sl for v in S.single_legs)):
+        return True
+    if sl.get("pendingExit") is order:
+        sl.pop("pendingExit")
+        S.save()
+    return False
+
+
+def _guard_extra(sl, actual, positions):
+    """Map a venue total to the owned difference; never assign paired units to a guard."""
+    if not sl.get("baseId"):
+        return actual
+    parents = [p for p in positions if p["id"] == sl["baseId"]]
+    if len(parents) != 1:
+        return math.nan
+    p = parents[0]
+    if (p["sym"] != sl["sym"] or sl["vid"] not in (p["a"], p["b"])
+            or p.get("closing") or abs(p["qty"] - sl["protectedQty"]) > 1e-9):
+        return math.nan
+    sign = 1 if (p["dir"] == "L") == (sl["vid"] == p["a"]) else -1
+    if (sign > 0) != sl["buy"]:
+        return math.nan
+    return round(actual - sign * p["qty"], 10)
+
+
+def _guard_signed(p):
+    q = p["qty"] if p["dir"] == "L" else -p["qty"]
+    return q, -q
+
+
+def _guard_qty_unit(client, sym, venue):
+    """Exact venue base increment. Never substitute the price tick."""
+    try:
+        if venue == "lt" or venue in ("xyz", "io"):
+            spec = (client.lt_spec[sym] if venue == "lt" else
+                    client.hl_spec[SYM_MAP[sym][venue]])
+            digits = int(spec["sz_dec"])
+            if not 0 <= digits <= 12 or digits != spec["sz_dec"]:
+                return None
+            return Decimal(1).scaleb(-digits)
+        book = {"arcus":"arc_spec", "aster":"aster_spec", "edgex":"edgex_spec",
+                "bp":"bp_spec", "ondo":"ondo_spec"}[venue]
+        unit = Decimal(str(getattr(client, book)[sym]["step"]))
+        if unit.is_finite() and 0 < unit <= 10**10 and unit.normalize().as_tuple().exponent >= -12:
+            return unit
+    except (KeyError, ValueError, AttributeError, ArithmeticError, TypeError):
+        pass
+    return None
+
+
+def _guard_pair_unit(client, sym, a, b):
+    # Each order is a multiple of both lot sizes AND 0.0001.
+    x = _guard_qty_unit(client, sym, a)
+    y = _guard_qty_unit(client, sym, b)
+    if not x or not y:
+        return None
+    scale = 10**12
+    size = math.lcm(10**8, int(x*scale), int(y*scale))
+    return Decimal(size).scaleb(-12).normalize()
+
+
+def _guard_choose_qty(budget, price, unit, cap=None):
+    # Round once (ties up). Never exceed a hard risk / inventory ceiling.
+    if not unit or not all(x.is_finite() and x > 0 for x in (price, budget, unit)):
+        return 0.
+    cost = price*unit
+    lots, rem = divmod(budget, cost)
+    if rem*2 >= cost:
+        lots += 1
+    if cap is not None:
+        if not cap.is_finite() or cap <= 0:
+            return 0.
+        lots = min(lots, cap // unit)
+    return float(lots*unit)
+
+
+def _guard_fits_order(qty, unit):
+    try:
+        q = Decimal(str(qty))
+        return bool(unit and q.is_finite() and q > 0 and q % Decimal(".0001") == 0
+                    and q % unit == 0)
+    except (ValueError, ArithmeticError, TypeError):
+        return False
+
+
+def _guard_qty_text(value):
+    return value.rstrip("0").rstrip(".") if "." in value else value
+
+
+def _guard_cover_left(target, filled, unit):
+    # Fills may have more digits than requests. Subtract exactly before flooring.
+    a, b = Decimal(str(target)), Decimal(str(filled))
+    if not unit or not a.is_finite() or not b.is_finite() or not 0 <= b < a:
+        return 0.
+    return float(((a-b)//unit)*unit)
+
+
+def _guard_exit_amount(client, sym, venue, actual):
+    # A reduce-only exit may need every digit of an existing fill.
+    unit = _guard_qty_unit(client, sym, venue)
+    return _guard_cover_left(abs(actual), 0, unit)
+def _guard_hedge_size(filled,requested,places,step=None):
+    # A maker may receive a partial amount finer than the hedge venue accepts.
+    if (not _guard_number(filled) or not _guard_number(requested)
+            or not 0<filled<=requested or not isinstance(places,int) or not 0<=places<=12):
+        return 0.,0.
+    amount=Decimal(str(filled))
+    unit = Decimal(str(step)) if step is not None else Decimal(1).scaleb(-min(4,places))
+    common = (amount//unit)*unit
+    return float(common),float(amount-common)
+
+
+def _guard_next_qty(price_a, price_b, held, target, slice_budget, room, ref_a, ref_b, dec, step=None):
+    # A shared base quantity must fit BOTH remaining quote budgets.
+    if not all(math.isfinite(x) and x > 0 for x in
+               (price_a, price_b, held, target, slice_budget, room, ref_a, ref_b)):
+        return 0.
+    D = lambda x: Decimal(str(x))
+    capacity = min((D(target)-D(held)*D(px))/D(ref) for px,ref in
+                   ((price_a, ref_a), (price_b, ref_b)))
+    unit = Decimal(str(step)) if step is not None else Decimal(1).scaleb(-min(4,dec))
+    ref = D(max(ref_a,ref_b))
+    return _guard_choose_qty(D(slice_budget), ref, unit, min(capacity, D(room)/ref))
+
+
+def _guard_number(value):
+    # Intent and receipt fields are JSON numbers. A boolean is not a quantity.
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _guard_add_receipt(order, receipt):
+    """Reject contradictory exchange evidence before it can overwrite the intent."""
+    if not isinstance(receipt, dict):
+        return False
+    if (receipt.get("venue", order["venue"]) != order["venue"]
+            or receipt.get("isBuy", order["isBuy"]) is not order["isBuy"]):
+        return False
+    for key in ("oid", "clientOrderId") if order["venue"] == "lt" else ("oid",):
+        if (order.get(key) is not None and receipt.get(key) is not None
+                and str(order[key]) != str(receipt[key])):
+            return False
+    requested = receipt.get("requestedQty", order["requestedQty"])
+    if not _guard_number(requested) or requested != order["requestedQty"]:
+        return False
+    q = receipt.get("filled")
+    if q is not None and (not _guard_number(q) or not 0 <= q <= requested):
+        return False
+    px = receipt.get("avgPx")
+    if px is not None and (not _guard_number(px) or (q and px <= 0)):
+        return False
+    return all(receipt.get(k) is None or type(receipt[k]) is bool
+               for k in ("terminal", "quantityConfirmed", "priceConfirmed", "ok", "uncertain"))
+
+
+def _guard_add_shape(it, p):
+    # A serial addition may stop after the first order. Neither route retries an
+    # order at the same venue. This must hold before grouping receipts by venue.
+    legs = it.get("opening")
+    qty = it.get("qty")
+    a, b = p["a"], p["b"]
+    if (a == b or p.get("dir") not in ("L", "S")
+            or it.get("buyA") is not (p["dir"] == "L")
+            or not _guard_number(qty) or qty <= 0 or it.get("closing") != []
+            or not isinstance(legs, list) or not 1 <= len(legs) <= 2):
+        return False
+    seen = set()
+    for order in legs:
+        if not isinstance(order, dict):
+            return False
+        v, amount = order.get("venue"), order.get("requestedQty")
+        limit = order.get("limitPx")
+        if (v not in (a,b) or v in seen or order.get("isBuy") is not ((v == a) == it["buyA"])
+                or not _guard_number(amount) or not 0 < amount <= qty
+                or not _guard_number(limit) or limit <= 0
+                or not _guard_add_receipt(order, order)):
+            return False
+        seen.add(v)
+    return True
+
+
+async def _guard_commit_entry(it,p):
+    """Keep the order log authoritative until the new position is on disk."""
+    if S.entryIntent is it and await S.flush_entry_state() and S.entryIntent is it:
+        S.entryIntent = None
+        if await _guard_write():
+            return True
+        if S.entryIntent is None:
+            S.entryIntent = it
+    p["entryAuditRequired"] = True
+    S.note("err",f"{p['sym']} 持仓或日志写入失败，暂停追加并保留核账记录")
+    return False
+
+
+async def _guard_timed(detail,key,request):
+    start=time.perf_counter()
+    try:
+        return await request
+    finally:
+        detail[key]=round((time.perf_counter()-start)*1000,3)
+
+
+async def _guard_preflight_books(sym,a,b,detail):
+    # Account and leverage reads still run. Only elide a redundant REST book
+    # refresh when both local books meet the tighter dispatch thresholds.
+    t=now_ms()
+    try:
+        x,y=(_guard_book_stamp(sym,v) for v in (a,b))
+        if (0<=t-x<=_GUARD_AGE_MS and 0<=t-y<=_GUARD_AGE_MS and abs(x-y)<=_GUARD_SKEW_MS
+                and B.fresh(sym,a,t,_GUARD_AGE_MS) and B.fresh(sym,b,t,_GUARD_AGE_MS)):
+            detail["bookSource"]="cache"
+            return
+    except (TypeError,KeyError,ValueError):
+        pass
+    detail["bookSource"]="refresh"
+    await V.refresh_pair_books(sym,a,b)
+
+
+def _guard_booked_totals(it,p):
+    """Verify a recorded pair plus its still-owned surplus without a second handoff."""
+    a,b=p["a"],p["b"]
+    x,y=_guard_signed(p)
+    ident=it["id"]
+    batches=[h for h in p.get("batchHistory",[]) if h.get("id")==ident]
+    guards=[sl for sl in S.single_legs if sl.get("baseId")==p["id"] or sl.get("id")==ident]
+    if not batches:
+        if guards or it.get("baseId") or p.get("entryIntentId")!=ident:
+            return None
+        return x,y
+    if (len(batches)!=1 or it.get("baseId")!=p["id"] or not _guard_add_shape(it,p)
+            or p.get("entryIntentId")==ident):
+        return None
+    batch=batches[0]
+    qty={o["venue"]:o.get("filled") for o in it["opening"]}
+    qa,qb=qty.get(a,0.),qty.get(b,0.)
+    if not all(_guard_number(v) for v in (qa,qb,batch.get("matched"),batch.get("excess"))):
+        return None
+    extra=round(abs(qa-qb),10)
+    if abs(batch["matched"]-min(qa,qb))>1e-9 or abs(batch["excess"]-extra)>1e-9:
+        return None
+    if not extra:
+        return None if guards else (x,y)
+    records=[r for r in S.recoveries if r.get("id")==ident]
+    if len(records)!=1 or len(guards)!=1:
+        return None
+    sl,rec=guards[0],records[0]
+    vid=a if qa>qb else b
+    if (sl.get("id")!=ident or sl.get("baseId")!=p["id"] or sl.get("sym")!=p["sym"]
+            or sl.get("vid")!=vid or sl.get("buy") is not ((vid==a)==it["buyA"])
+            or sl.get("protectedQty")!=p["qty"] or not _guard_number(sl.get("qty"))
+            or abs(sl["qty"]-extra)>1e-9 or sl.get("pendingExit") or sl.get("exitEvidence")
+            or rec.get("sym")!=p["sym"] or rec.get("baseId")!=p["id"]
+            or rec.get("phase")!="guarding" or rec.get("mode")!="single_leg_guard"
+            or rec.get("closing") or rec.get("flatVerified")):
+        return None
+    residual=extra if sl["buy"] else -extra
+    return (x+residual,y) if vid==a else (x,y+residual)
+
+
+async def _guard_already_booked(it):
+    # A crash after snapshot replacement but before WAL clearing leaves both.
+    # Never hand an already booked order to the normal unpaired-entry recovery.
+    ident=it.get("id")
+    if not ident:
+        return False
+    found=[p for p in S.positions if p.get("entryIntentId")==ident or any(
+        h.get("id")==ident for h in p.get("batchHistory",[]))]
+    if not found:
+        return False
+    p=found[0]
+    if (len(found)==1 and (it["sym"],it["a"],it["b"])==(p["sym"],p["a"],p["b"])
+            and not p.get("closing") and not it.get("closing")):
+        try:
+            pa,pb=await V.read_pos_pair(p["sym"],p["a"],p["b"])
+            totals=_guard_booked_totals(it,p)
+            if (totals and abs(pa-totals[0])<=1e-9 and abs(pb-totals[1])<=1e-9
+                    and _guard_delta(it,p["a"],p["b"],pa-it["preA"],pb-it["preB"])
+                    and await _guard_commit_entry(it,p)):
+                return True
+        except Exception:
+            pass
+    _guard_defer(it,"已记账批次待核实，不重复合并或回补")
+    return True
+
+
+async def _guard_finish_add(it):
+    """Query only on recovery. No new orders from this function, even after a restart."""
+    sym, a, b = it["sym"], it["a"], it["b"]
+    p = next((v for v in S.positions if v["id"] == it["baseId"]), None)
+    if (not p or p.get("closing") or (p["sym"],p["a"],p["b"]) != (sym,a,b)
+            or _guard_signed(p) != (it["preA"],it["preB"])):
+        _guard_defer(it, "追加前底仓待核对")
+        return False
+    if not _guard_add_shape(it, p):
+        _guard_defer(it, "追加方向、数量或回执异常")
+        return False
+    legs = it["opening"]
+    for order in legs:
+        if not _guard_final(order, order):
+            r = await V.close_order_status(sym, order["venue"], order)
+            if _guard_add_receipt(order, r) and not r.get("uncertain"):
+                merged=merge_order_receipt(order,r)
+                if not _guard_add_receipt(order, merged):
+                    _guard_defer(it, "追加查单回执冲突")
+                    return False
+                order["ok"]=bool(merged.get("ok"))
+                save_order_evidence(order, merged)
+        if not _guard_final(order, order):
+            _guard_defer(it, "追加回执待确认")
+            return False
+    pa,pb = await V.read_pos_pair(sym,a,b)
+    if (not _guard_number(pa) or not _guard_number(pb)
+            or not _guard_add_shape(it, p)
+            or not _guard_delta(it,a,b,pa-it["preA"],pb-it["preB"])):
+        _guard_defer(it, "追加成交与实际持仓待核对")
+        return False
+    by = {o["venue"]:o for o in legs}
+    qa,qb = (by.get(v,{}).get("filled",0.) for v in (a,b))
+    paired = min(qa,qb)
+    extra = round(abs(qa-qb),10)
+    vid = a if qa > qb else b
+    if extra and (extra < .0001 or abs(round(extra,6)-extra)>1e-10 or S.single_legs):
+        _guard_defer(it, "追加差额需核对")
+        return False
+    # Precompute the entire merge before publishing state. An equal partial fill is a pair.
+    updated = dict(p)
+    audit={}
+    if paired:
+        c = it.get("entryCheck")
+        original = legs[1].get("originalLimitPx", legs[1]["limitPx"])
+        if (isinstance(c, dict) and all(_guard_number(c.get(k)) for k in ("med","fee","open","net"))
+                and c["fee"] >= 0 and _guard_number(original) and original > 0):
+            audit=_guard_account(it,legs[0]["venue"],legs[0]["isBuy"],legs[0]["avgPx"],
+                                 legs[1]["avgPx"],original,bool(legs[1].get("relaxed")))
+            if audit["emergencyHedge"]:
+                updated.update(emergencyHedge=True,entryClass="emergency")
+        else:
+            # Old WALs may lack the reference spread. Preserve verified inventory,
+            # never invent an entry edge, and block further exposure until audited.
+            audit = dict(entryClass="unverified", entryAuditRequired=True)
+            updated["entryAuditRequired"] = True
+            S.note("err",f"{sym} 追加成交已核实，价差基准不完整，暂停新增并待核账")
+        if any((o["avgPx"]>o["limitPx"]+1e-10 if o["isBuy"] else o["avgPx"]<o["limitPx"]-1e-10) for o in legs):
+            updated.update(entryAuditRequired=True,emergencyHedge=True,entryClass="emergency")
+            S.note("err",f"{sym} 追加成交价超出原限价，保留实际仓位并暂停新增")
+        new_q = round(p["qty"]+paired,10)
+        for field,v in (("pxA",a),("pxB",b)):
+            updated[field] = (p[field]*p["qty"]+paired*by[v]["avgPx"])/new_q
+        updated.update(qty=new_q, N=round(new_q*(updated["pxA"]+updated["pxB"])/2,2),
+                       inS=(updated["pxA"]/updated["pxB"]-1)*1e4)
+        updated["entryFeesEstimateU"] = p.get("entryFeesEstimateU",0.) + sum(
+            paired*by[v]["avgPx"]*venue_fee_pct(v,sym)/100 for v in (a,b))
+    updated["batchHistory"] = p.get("batchHistory",[]) + [
+        dict(id=it["id"], matched=paired, excess=extra, opening=legs, **audit)]
+    if extra:
+        residual = dict(by[vid], filled=extra, requestedQty=extra)
+        proof = dict(id=it["id"],opening=[residual])
+        why = "追加未配平，停止追加并仅托管差额"
+        sl = await _handoff_single_leg(sym,a,b,vid,extra if residual["isBuy"] else -extra,proof,why)
+        sl.update(baseId=p["id"],protectedQty=updated["qty"])
+        S.recoveries.append(dict(id=it["id"],sym=sym,pk=p["pk"],t=it["t"],reason=why,
+            phase="guarding",mode="single_leg_guard",pendingPnL=True,flatVerified=False,
+            opening=[residual],closing=[],baseId=p["id"],matchedQty=paired,missedVenues=sorted(_guard_missed(legs)),
+            lastPositions={a:pa,b:pb},pnl_u=None))
+    p.update(updated)
+    if not await _guard_commit_entry(it,p):
+        return False
+    S.note("err" if extra else "fill", f"{sym} 追加配平 {paired:g}，差额 {extra:g}，累计 {p['qty']:g}")
+    return (paired > 0 and not extra and not updated.get("emergencyHedge")
+            and not updated.get("entryAuditRequired"))
+
+
+def _guard_add_hedge(sym,side,px,tick):
+    # Mirror the first-batch cushion only after the first confirmed fill.
+    v,buy,ref,limit=side
+    try:
+        bid,ask,_=B.top(sym,v)
+        touch=float((ask if buy else bid) or 0.)
+        if not math.isfinite(touch) or touch<=0:
+            return side,True
+        bound=float(px)-float(tick) if buy else float(px)+float(tick)
+        raw=(min(max(float(limit),touch*1.0010),bound) if buy else
+             max(min(float(limit),touch*.9990),bound))
+        adjusted=Decimal(quantize_dec(raw,str(tick),up=not buy)[0])
+        if not adjusted.is_finite() or adjusted<=0:
+            return side,True
+        relaxed=(adjusted>limit if buy else adjusted<limit)
+        return (v,buy,touch,adjusted),relaxed
+    except (ArithmeticError,ValueError,TypeError,KeyError,IndexError):
+        return side,True
+
+
+async def _guard_send_add(p, n, q, sides, check=None, tick=None):
+    sym,a,b = p["sym"],p["a"],p["b"]
+    ca,cb = _guard_signed(p)
+    it = dict(id=f"{p['id']}-add-{n}",baseId=p["id"],phase="add",sym=sym,pk=p["pk"],
+              t=now_ms(),entryCheck=check,a=a,b=b,preA=ca,preB=cb,qty=q,buyA=ca>0,opening=[],closing=[])
+    def record(side, amount):
+        v,buy,ref,lim = side
+        o = entry_order_intent(it,"opening",v,amount,buy,"IOC",persist=False)
+        o.update(feePct=entry_order_fee(sym,v,False),limitPx=float(lim))
+        return o
+    async def submit(o,side):
+        v,buy,ref,lim = side
+        extra = {"client_order_id":o["clientOrderId"]} if v=="lt" else {}
+        try:
+            r = await V.order(sym,v,o["requestedQty"],buy,ref,0.,False,
+                              pre_pos=ca if v==a else cb, entry_limit=lim,**extra)
+        except Exception as exc:
+            S.note("err",f"{sym} 追加回执异常 {type(exc).__name__}")
+            return False
+        if not _guard_add_receipt(o, r):
+            S.note("err",f"{sym} 追加回执与委托不符，保留原委托并核对")
+            return False
+        if r.get("uncertain"):
+            for key in ("oid","clientOrderId"):
+                if isinstance(r,dict) and r.get(key) is not None:
+                    o[key]=r[key]
+            await _guard_write()
+            return False
+        o["ok"]=bool(r.get("ok"))
+        save_order_evidence(o,r,persist=False)
+        if not await _guard_write():
+            p["entryAuditRequired"]=True
+            S.note("err",f"{sym} 追加成交记录写入失败，需核实")
+        return _guard_final(o,r)
+    first,second = sides
+    o1 = record(first,q)
+    if {a,b}.intersection(("xyz","lt","ondo","edgex")):
+        if not await _guard_dispatch(it,first[0],second[0],first[1],q,first[3],second[3],False):
+            return False
+        if await submit(o1,first) and o1["filled"]>0:
+            amount,remainder = _guard_hedge_size(o1["filled"],q,p["qDec"],(check or {}).get("qtyStep"))
+            if remainder:
+                it["hedgeRemainder"]=remainder
+            _add_tol = max(1e-7, float(first[3]) * 1e-6)
+            if (0<amount<=q and amount>=float((check or {}).get("minimumQty",0.)) and
+                    (o1["avgPx"]<=float(first[3])+_add_tol if first[1] else o1["avgPx"]>=float(first[3])-_add_tol)):
+                original=second[3]
+                relaxed=False
+                if tick is not None:
+                    second,relaxed=_guard_add_hedge(sym,second,o1["avgPx"],tick)
+                o2 = record(second,amount)
+                o2.update(originalLimitPx=float(original),relaxed=relaxed)
+                if not await _guard_write():
+                    # No call to the venue has happened for this leg.
+                    it["opening"].remove(o2)
+                    S.note("err",f"{sym} 对冲日志未写入，未发第二腿，仅核对首腿差额")
+                    await _guard_write()
+                else:
+                    await submit(o2,second)
+    else:
+        o2 = record(second,q)
+        if not await _guard_dispatch(it,first[0],second[0],first[1],q,first[3],second[3],False):
+            return False
+        await asyncio.gather(submit(o1,first),submit(o2,second),return_exceptions=True)
+    return await _guard_finish_add(it)
+
+
+async def _guard_followups(p, slices, target, leg1, leg2, buy1, tick, req_ob, req_net, max_ob, slip):
+    sym,a,b = p["sym"],p["a"],p["b"]
+    start = time.perf_counter()
+    try:
+        for n in range(2,slices+1):
+            if S.mode!="live" or S.entryIntent or S.single_legs or p.get("emergencyHedge") or p.get("entryAuditRequired"):
+                break
+            remaining = 1.0 - (time.perf_counter()-start)
+            if remaining <= 0:
+                break
+            pa,pb = await asyncio.wait_for(V.read_pos_pair(sym,a,b),timeout=remaining)
+            if (not math.isfinite(pa) or not math.isfinite(pb)
+                    or abs(pa-_guard_signed(p)[0])>1e-9 or abs(pb-_guard_signed(p)[1])>1e-9
+                    or not _guard_entry() or S.mode!="live" or loss_blocked()[0]
+                    or p.get("closing") or p not in S.positions or not V.ready
+                    or time.perf_counter()-start >= 1.0):
+                break
+            budget = target/slices
+            room,_ = pair_margin_room(venue_wallet(a),venue_wallet(b))
+            ev = eval_sym_pair(sym,a,b,now_ms(),budget,strict_age_ms=EXEC_FRESH_MS)
+            if (not ev or ev["dir"]!=p["dir"] or not ev["depOk"] or ev["boundBlocked"]
+                    or ev["netDev"]<req_net or ev["dev"]<req_ob
+                    or max(abs(ev["midSpr"]),abs(ev["dev"]))>max_ob):
+                break
+            r1,m1,r2,m2 = (float(ev[k]) for k in (
+                ("vwapA","margA","vwapB","margB") if leg1==a else ("vwapB","margB","vwapA","margA")))
+            if (m1>r1*(1+slip/1e4) if buy1 else m1<r1*(1-slip/1e4)):
+                break
+            limits = entry_price_limits(buy1,m1,m2,r2,tick,req_net+float(ev["feeBp"]),slip)
+            if not limits:
+                break
+            l1,l2=limits
+            ra,rb = max(r1,m1,float(l1)),max(r2,m2,float(l2))
+            if leg1!=a:
+                ra,rb = rb,ra
+            _,minimum,dec = V.calc_qty(sym,a,b,budget,(r1+r2)/2)
+            unit = _guard_pair_unit(V,sym,a,b)
+            if not unit:
+                break
+            q = _guard_next_qty(p["pxA"],p["pxB"],p["qty"],target,budget,
+                                room*active_leverage(),ra,rb,dec,unit)
+            if (q<minimum or q*min(r1,r2)<25 or
+                    not _guard_pair(sym,leg1,leg2,buy1,q,l1,l2,False)):
+                break
+            if not _guard_number(ev.get("med")):
+                break
+            check=dict(budget=budget,open=req_ob,net=req_net,maxBp=max_ob,fee=float(ev["feeBp"]),med=ev["med"],
+                       sourceRawBp=ev.get("rawEdge"),signalMs=now_ms())
+            check["minimumQty"]=float(minimum)
+            check["qtyStep"] = str(unit)
+            if not await _guard_send_add(p,n,q,((leg1,buy1,r1,l1),(leg2,not buy1,r2,l2)),check,tick=tick):
+                break
+    except Exception as exc:
+        if S.entryIntent and S.entryIntent.get("baseId")==p["id"]:
+            _guard_defer(S.entryIntent,"追加结果待核对")
+        S.note("err",f"{sym} 停止追加 {type(exc).__name__}")
+
+# UTC+8 local event window. This predicate is used ONLY before adding exposure.
+_GUARD_BLOCK_AT = (4 * 60 + 50) * 60000
+_GUARD_VENUE_COOL_MS = 60000
+_GUARD_TOP_RATIO = 1.5
+
+
+def _guard_event(t):
+    local = (int(t) + 8*3600000) % 86400000
+    return _GUARD_BLOCK_AT - 7000 <= local < _GUARD_BLOCK_AT + 15000
+
+
+def _guard_missed(legs):
+    # Refuse to infer zero fills from a transport error. Group retries by venue.
+    totals = {}
+    for o in legs:
+        v = o.get("venue")
+        q = finite(o.get("filled"))
+        if not v or q is None or q < 0 or not o.get("terminal") or not o.get("quantityConfirmed"):
+            return set()
+        totals[v] = totals.get(v,0.) + q
+    return {v for v,q in totals.items() if q==0} if any(totals.values()) else set()
+
+
+def _guard_blocked(t,a,b,records):
+    if _guard_event(t):
+        return "04:50 前后暂停新增"
+    for rec in reversed(records):
+        if rec.get("mode") != "single_leg_guard":
+            continue
+        stamp = rec.get("resolvedAt") or rec.get("t")
+        if stamp and 0 <= t-stamp < _GUARD_VENUE_COOL_MS:
+            if (set(rec.get("missedVenues",[])) | _guard_missed(rec.get("opening",[]))).intersection((a,b)):
+                return "该交易所近期单腿零成交，暂停新增"
+    return ""
+
+
+def _guard_book_stamp(sym,venue):
+    return B.lt_t[sym] if venue=="lt" else B.books[sym].get(venue,{}).get("t",0)
+
+
+def _guard_snapshot(sym,venue,start,old):
+    # Never replace newer WS data with a slow REST snapshot.
+    stamp = _guard_book_stamp(sym,venue)
+    return stamp==old and stamp<start<=now_ms()
+
+
+def _guard_liquid(book,buy,limit,qty,t,passive=False):
+    if not _guard_depth(book,buy,limit,qty,t,passive):
+        return False
+    if passive:
+        return True
+    # Some BBO handlers retain old deeper levels. Only fresh top size counts.
+    px, amount = map(float, (book["asks"] if buy else book["bids"])[0])
+    return (math.isfinite(amount) and amount >= _GUARD_TOP_RATIO*qty and
+            (px<=float(limit) if buy else px>=float(limit)))
+
+
+def _guard_spread(leg1, buy, px1, px2, a, med, fee):
+    x,y = (float(px1),float(px2)) if leg1==a else (float(px2),float(px1))
+    sign = -1 if buy==(leg1==a) else 1
+    if not all(math.isfinite(v) for v in (x,y,med,fee)) or min(x,y)<=0 or fee<0:
+        raise ValueError("bad entry evidence")
+    return _native.spread(x,y,sign,med,fee)
+
+
+def _guard_ok_price(it,leg1,leg2,buy,qty,one,two,maker):
+    # Re-evaluate both the strategy edge and the real fee-adjusted spread.
+    # Do not use this predicate to prevent completion of a hedge already in flight.
+    sym,a,b = it["sym"],it["a"],it["b"]
+    t = now_ms()
+    c = it["entryCheck"]
+    ev = eval_sym_pair(sym,a,b,t,c["budget"],strict_age_ms=_GUARD_AGE_MS)
+    if (not ev or ev["dir"]!=("L" if it["buyA"] else "S")
+            or not ev["depOk"] or ev["boundBlocked"]
+            or not all(math.isfinite(float(ev[k])) for k in ("med","dev","netDev","feeBp","midSpr"))
+            or max(abs(ev["dev"]),abs(ev["midSpr"]))>c["maxBp"]):
+        return False
+    fee = c["fee"] if maker else max(c["fee"],float(ev["feeBp"]))
+    if not maker and (ev["dev"]<c["open"] or ev["netDev"]<c["net"]):
+        return False
+    if maker and (ev["dev"]<0 or not S.cfg.get("dualTrack") or
+                  compute_live_trap_px(ev,leg1,max(c["open"],c["net"]+fee))[0] is None):
+        return False
+    x = float(one) if maker else float(B.get(sym,leg1)["asks" if buy else "bids"][0][0])
+    y = float(B.get(sym,leg2)["bids" if buy else "asks"][0][0])
+    raw,dev,net = _guard_spread(leg1,buy,x,y,a,float(ev["med"]),fee)
+    c.update(lastRawBp=round(raw,4),lastDevBp=round(dev,4),lastNetBp=round(net,4),
+             med=float(ev["med"]),fee=fee)
+    if _native.shortfall(dev,fee,net,c["open"],c["net"]) or dev>c["maxBp"]:
+        return False
+    room,_ = pair_margin_room(venue_wallet(a),venue_wallet(b))
+    return math.isfinite(room) and room*active_leverage()+1e-8>=qty*(x+y)/2
+
+
+def _guard_account(it,leg1,buy,px1,px2,limit,relaxed=False):
+    c=it["entryCheck"]
+    raw,dev,net=_guard_spread(leg1,buy,px1,px2,it["a"],c["med"],c["fee"])
+    crossed = float(px2)<float(limit)-1e-10 if buy else float(px2)>float(limit)+1e-10
+    shortfall=_native.shortfall(dev,c["fee"],net,c["open"],c["net"])
+    rescue=bool(relaxed or crossed or shortfall)
+    return dict(emergencyHedge=rescue,entryClass="emergency" if rescue else "normal",
+                execution=dict(c,fillRawBp=round(raw,4),fillDevBp=round(dev,4),fillNetBp=round(net,4),
+                               originalHedgeLimit=float(limit),hedgeFill=float(px2),
+                               beyondLimit=crossed,belowThreshold=shortfall))
+
+
+async def _guard_write():
+    try:
+        return await S.save_wal_async()
+    except Exception as err:
+        S.note("err",f"订单日志写入异常 {type(err).__name__}")
+        return False
+
+
+async def _guard_dispatch(it,leg1,leg2,buy,qty,one,two,maker):
+    if S.entryIntent is not it:
+        return False
+    start=time.perf_counter()
+    cfg=dict(S.cfg)
+    persisted=await _guard_write()
+    if S.entryIntent is not it:
+        return False
+    fail_why = "unknown"
+    try:
+        c=it["entryCheck"]
+        c["walMs"]=round((time.perf_counter()-start)*1000,3)
+        if not persisted:
+            fail_why = "wal_write"
+        elif cfg!=S.cfg:
+            fail_why = "cfg_changed"
+        elif S.mode!="live" or not V.ready:
+            fail_why = "not_live_or_ready"
+        elif not _guard_fits_order(qty, _guard_pair_unit(V,it["sym"],leg1,leg2)):
+            fail_why = "qty_unit"
+        elif loss_blocked(it)[0]:
+            fail_why = "loss_blocked"
+        elif not _guard_entry(it):
+            fail_why = "entry_guard"
+        elif not _guard_pair(it["sym"],leg1,leg2,buy,qty,one,two,maker):
+            _b1, _b2, _t = B.get(it["sym"], leg1), B.get(it["sym"], leg2), now_ms()
+            _a1 = (_t - _b1["t"]) if _b1 else -1
+            _a2 = (_t - _b2["t"]) if _b2 else -1
+            _sk = abs(_b1["t"] - _b2["t"]) if (_b1 and _b2) else -1
+            _sub = ("arcus_maker" if (maker and leg1=="arcus") else
+                    "blocked" if _guard_blocked(_t,leg1,leg2,getattr(S,"recoveries",[])) else
+                    "skew" if _sk > _GUARD_SKEW_MS else
+                    "liq2" if not (_b2 and _guard_liquid(_b2, not buy, two, qty, _t)) else
+                    "liq1" if not (_b1 and _guard_liquid(_b1, buy, one, qty, _t, maker)) else "lt_stable")
+            fail_why = f"pair:{_sub}(age={_a1}/{_a2}ms,skew={_sk}ms)"
+        elif not _guard_ok_price(it,leg1,leg2,buy,qty,one,two,maker):
+            fail_why = "ok_price"
+        else:
+            c["dispatchMs"]=now_ms()
+            c["ageMs"]=[c["dispatchMs"]-_guard_book_stamp(it["sym"],v) for v in (leg1,leg2)]
+            if _native.age_check(*c["ageMs"],_GUARD_AGE_MS):
+                return True
+            fail_why = f"age({c['ageMs'][0]}/{c['ageMs'][1]}ms>{_GUARD_AGE_MS}ms)"
+    except Exception as exc:
+        fail_why = f"exc:{type(exc).__name__}"
+        S.note("err",f"发送前复核失败 {type(exc).__name__}")
+    # No orders have been sent. Keep ownership until the abort itself is durable.
+    it["notSent"]=True
+    S.entryIntent=None
+    if persisted and not await _guard_write() and S.entryIntent is None:
+        S.entryIntent=it
+        _guard_defer(it,"未发送，撤销本地订单记录失败")
+    S.note("err",f"{it['sym']} 复核未通过({fail_why})，本批未发单")
+    return False
+
+
+# Reuse the two top prices already computed by the Lighter WS crossed-book check.
+_guard_lt_history = {}
+
+
+def _guard_lt_update(sym,t,bid,ask):
+    if not (0 < bid < ask and math.isfinite(ask)):
+        _guard_lt_history.pop(sym,None)
+        return
+    row = _guard_lt_history.get(sym)
+    if not row or not 0 <= t-row[0] <= 400:
+        until = max(t,row[6]) if row else t
+        _guard_lt_history[sym] = (t,bid,ask,t,bid,ask,until,t)
+        return
+    last,prev_b,prev_a,start,base_b,base_a,until,anchor = row
+    if any(abs(new-old)*10000 >= old*4 for new,old in
+           ((bid,prev_b),(ask,prev_a),(bid,base_b),(ask,base_a))):
+        start,base_b,base_a,until,anchor = t,bid,ask,max(until,t+750),t
+    elif t-anchor >= 500:
+        anchor,base_b,base_a = last,prev_b,prev_a
+    _guard_lt_history[sym] = (t,bid,ask,start,base_b,base_a,until,anchor)
+
+
+def _guard_lt_stable(sym,book,t):
+    data = _guard_lt_history.get(sym)
+    if not data:
+        return False
+    last,bid,ask,start,_,_,until,_ = data
+    return (last==book["t"] and 0<=t-last<=250 and last-start>=100 and t>=until
+            and float(book["bids"][0][0])==bid and float(book["asks"][0][0])==ask)
 async def open_pair_trade(ev: dict, track: str = "taker"):
     t_start = time.perf_counter()
     is_maker_track = (track == "maker")
     sym, pk, va, vb, dir_ = ev["sym"], ev["pk"], ev["a"], ev["b"], ev["dir"]
+    risk_reason = _guard_blocked(now_ms(),va,vb,S.recoveries)
+    if risk_reason:
+        mark_pair_backoff(sym,pk,"precheck",risk_reason)
+        return
+    if not _guard_entry():
+        mark_pair_backoff(sym, pk, "precheck", "存在未核实持仓或单腿")
+        return
     if len(S.positions) >= max_concurrent() or pair_conflicts_held(sym, va, vb):
         return
     if is_maker_track and (float(S.cfg.get("dualTrack", 0.0)) < 0.5 or len(S.positions) >= maker_slot_cap()):
@@ -5464,14 +7320,15 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     wal_fresh = (now0 - WAL[wa].get("t", 0) <= 8000) and (now0 - WAL[wb].get("t", 0) <= 8000)
     books_hot = B.fresh(sym, va, now0, FAST_PATH_BOOK_MS) and B.fresh(sym, vb, now0, FAST_PATH_BOOK_MS)
 
+    preflight_detail=dict(levReady=lev_ready,walletFresh=wal_fresh,booksHot=books_hot,bookSource="fast")
     if lev_ready and wal_fresh and books_hot and not any_open_positions_on_venues(sym, va, vb):
         pa0, pb0 = 0.0, 0.0
     else:
         ok_a, ok_b, (pa0, pb0), _ = await asyncio.gather(
-            V.ensure_leverage(sym, va),
-            V.ensure_leverage(sym, vb),
-            V.read_pos_pair(sym, va, vb),
-            V.refresh_pair_books(sym, va, vb),
+            _guard_timed(preflight_detail,"leverageAMs",V.ensure_leverage(sym,va)),
+            _guard_timed(preflight_detail,"leverageBMs",V.ensure_leverage(sym,vb)),
+            _guard_timed(preflight_detail,"positionsMs",V.read_pos_pair(sym,va,vb)),
+            _guard_timed(preflight_detail,"booksMs",_guard_preflight_books(sym,va,vb,preflight_detail)),
         )
         if not (ok_a and ok_b):
             S.note("err", f"{sym} 杠杆预检失败 ({va}/{vb})，跳过")
@@ -5503,7 +7360,10 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
             mark_pair_backoff(sym, pk, "precheck")
             return
         # Compute exact trap price guaranteeing >= req_ob (or BBO if live dev already >= req_ob!)
-        pair_fee_m = 0.0 if ("lt" in (va, vb)) else max(0.0, float(ev2["feeBp"]) - venue_fee_pct(first_vid, sym) * 100.0)
+        maker_rate=entry_order_fee(sym,first_vid,True)
+        if maker_rate is None:
+            maker_rate=venue_fee_pct(first_vid,sym)
+        pair_fee_m=max(0.,float(ev2["feeBp"])+(maker_rate-venue_fee_pct(first_vid,sym))*100.)
         req_dev_trap = max(req_ob, req_net + pair_fee_m)
         trap_px_cand, trap_dist = compute_live_trap_px(ev2, first_vid, req_dev_trap)
         if trap_px_cand is None:
@@ -5528,6 +7388,8 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
             first_vid, leg1_why = "ondo", "v8.9 Ondo先手(避尾部1-2s抖动单腿)"
         elif "lt" in (va, vb):
             first_vid, leg1_why = "lt", "v8.9.4 Lighter先手(避500-1000ms慢腿单腿)"
+        elif "edgex" in (va, vb):
+            first_vid, leg1_why = "edgex", "v8.9.6 EdgeX先手(避330-550ms慢腿单腿)"
         ev2_net = float(ev2["netDev"])
 
     ref_a = float(ev2["vwapA"])
@@ -5545,14 +7407,15 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     slices = want_slices
     slice_N = N / slices
     qty, _, _ = V.calc_qty(sym, va, vb, slice_N, mid_px)
-    while slices > 1 and (slice_N < 25.0 or qty < min_q):
-        slices -= 1
-        slice_N = N / slices
-        qty, _, _ = V.calc_qty(sym, va, vb, slice_N, mid_px)
-    if qty < min_q:
-        qty = total_qty
-        slices = 1
-        slice_N = float(N)
+    qty_step = _guard_pair_unit(V,sym,va,vb)
+    if not qty_step:
+        return
+    if Decimal(str(qty))*Decimal(str(mid_px)) > Decimal(str(N)):
+        qty = _guard_choose_qty(Decimal(str(slice_N)), Decimal(str(mid_px)), qty_step,
+                                Decimal(str(N))/Decimal(str(mid_px)))
+    if not _guard_size(N, slices, qty, min_q):
+        mark_pair_backoff(sym, pk, "precheck", "首批不足最小下单量，跳过")
+        return
 
     if first_vid == va:
         leg1, buy1, ref1, marg1, pre1 = va, buy_a, ref_a, marg_a, pa0
@@ -5593,6 +7456,10 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         return
     first_limit, hedge_limit = limits
 
+    if S.mode != "live" or not _guard_entry() or not _guard_pair(
+            sym, leg1, leg2, buy1, qty, first_limit, hedge_limit, is_maker_track):
+        mark_pair_backoff(sym, pk, "precheck", "发送前持仓、行情时差或限价内深度未通过")
+        return
     pre_tot = float((S.loss.get("last") or {}).get("total") or 0.0)
     prep_ms = (time.perf_counter() - t_start) * 1000.0
     tr_tag = "[双轨制·挂单]" if is_maker_track else "[主轨·吃单]"
@@ -5603,19 +7470,27 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         f"偏离 +{ev2['dev']:.1f}bp (净+{ev2_net:.1f}bp) | 首腿 {leg1}({leg1_why}/预检{prep_ms:.1f}ms) | {qty} (~{qty*mid_px:.0f}U)",
     )
 
+    S.note("sig", f"{sym} {'挂单后对冲' if is_maker_track else ('串行' if {'xyz','ondo','lt','edgex'}.intersection((leg1,leg2)) else '并发')} {leg1}/{leg2} 盘口年龄ms={now_ms()-_guard_book_stamp(sym,leg1)}/{now_ms()-_guard_book_stamp(sym,leg2)}")
     intent = dict(id=f"{sym}-{now_ms()}", sym=sym, pk=pk, a=va, b=vb, preA=pa0, preB=pb0,
                   buyA=buy_a, qty=qty, t=now_ms(), phase="opening", opening=[], closing=[],
                   pendingPnl=True, u=None)
+    intent["entryCheck"]=dict(budget=N,open=req_ob,net=req_net,maxBp=max_ob,
+        fee=fee_budget,sourceRawBp=ev.get("rawEdge"),signalMs=ev.get("_scanAt",now_ms()),
+        med=float(ev2["med"]),preflightMs=round(prep_ms,3),preflightDetail=preflight_detail)
+    intent["entryCheck"]["qtyStep"] = str(qty_step)
+    rescue_used=False
     first = entry_order_intent(intent, "opening", leg1, qty, buy1, "ALO" if is_maker_track else "IOC", persist=False)
     first["feePct"] = entry_order_fee(sym, leg1, is_maker_track)
     q_cap = min(q_dec, 4)
-    dust_tol = max(10 ** (-min(q_dec, 3)), 0.002)
+    dust_tol = 1e-9
+    first_remainder=0.
 
-    if (not is_maker_track) and ("xyz" not in (leg1, leg2)) and ("ondo" not in (leg1, leg2)) and ("lt" not in (leg1, leg2)):
+    if _native.parallel(is_maker_track,leg1,leg2) and ("edgex" not in (leg1, leg2)):
         # v7.4 Ultra-Fast Parallel Dual-Leg IOC (for non-HL-xyz fast venues: Arcus/Aster/Lighter/EdgeX)
         second = entry_order_intent(intent, "opening", leg2, qty, buy2, "IOC", persist=False)
         second["feePct"] = entry_order_fee(sym, leg2, False)
-        S.save_wal()
+        if not await _guard_dispatch(intent,leg1,leg2,buy1,qty,first_limit,hedge_limit,is_maker_track):
+            return
         t_l1 = time.perf_counter()
         extra1 = {"client_order_id": first["clientOrderId"]} if leg1 == "lt" else {}
         extra2 = {"client_order_id": second["clientOrderId"]} if leg2 == "lt" else {}
@@ -5632,34 +7507,98 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
                 save_order_evidence(first, res1, persist=False)
             if isinstance(res2, dict):
                 save_order_evidence(second, res2, persist=False)
-            S.save_wal()
+            if not await _guard_write():
+                S.note("err",f"{sym} 开仓状态日志写入失败，需核实")
             S.save_async()
             await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, "并发双腿回报异常")
             return
         r1, r2 = res1, res2
         save_order_evidence(first, r1, persist=False)
-        save_order_evidence(second, r2, persist=True)
+        save_order_evidence(second, r2, persist=False)
+        if not await _guard_write():
+            S.note("err",f"{sym} 成交证据写入失败，暂停追加")
+            intent["auditFailed"]=True
+        S.save_async()
         f1 = finite((r1 or {}).get("filled"))
         f2 = finite((r2 or {}).get("filled"))
-        if f1 == 0 and f2 == 0 and first.get("terminal") and second.get("terminal") and not r1.get("uncertain") and not r2.get("uncertain"):
+        if f1 == 0 and f2 == 0 and _guard_final(first,r1) and _guard_final(second,r2) and not r1.get("uncertain") and not r2.get("uncertain"):
             S.entryIntent = None
-            S.save_wal()
+            if not await _guard_write():
+                S.note("err",f"{sym} 开仓状态日志写入失败，需核实")
             S.save_async()
             cool_s = mark_pair_backoff(sym, pk, "ioc_miss")
             S.note("sys", f"{tr_tag} 并发双腿 {sym} 零成交 ({par_ms:.0f}ms)，无敞口，轮换冷却 {cool_s}s")
             return
         px1 = finite((r1 or {}).get("avgPx"))
         px2 = finite((r2 or {}).get("avgPx"))
-        q_filled = round(min(f1 or 0.0, f2 or 0.0), q_cap)
+        # v8.9.8 Iron-Law 1-shot hedge retry when parallel mode fills one leg in full and the other misses IOC with 0 fill
+        _l1_full = (not r1.get("uncertain") and first.get("terminal") and first.get("priceConfirmed")
+                    and first.get("quantityConfirmed") and r1.get("ok") and f1 is not None
+                    and abs(f1 - qty) <= dust_tol and px1 and px1 > 0)
+        _l2_full = (not r2.get("uncertain") and second.get("terminal") and second.get("priceConfirmed")
+                    and second.get("quantityConfirmed") and r2.get("ok") and f2 is not None
+                    and abs(f2 - qty) <= dust_tol and px2 and px2 > 0)
+        _l1_zero = (not r1.get("uncertain") and _guard_final(first, r1) and f1 == 0
+                    and "-4217" not in str((r1 or {}).get("reason") or "") and "-4218" not in str((r1 or {}).get("reason") or ""))
+        _l2_zero = (not r2.get("uncertain") and _guard_final(second, r2) and f2 == 0
+                    and "-4217" not in str((r2 or {}).get("reason") or "") and "-4218" not in str((r2 or {}).get("reason") or ""))
+        if (_l1_full and _l2_zero) or (_l2_full and _l1_zero):
+            _miss2 = bool(_l1_full and _l2_zero)
+            _mleg, _mbuy, _mpre, _fpx = (leg2, buy2, pre2, float(px1)) if _miss2 else (leg1, buy1, pre1, float(px2))
+            try:
+                _mtick = Decimal("0.01") if _mleg == "xyz" else (
+                    Decimal(1).scaleb(-int(specs[_mleg][sym]["px_dec"])) if _mleg == "lt" else specs[_mleg][sym]["tick"])
+                _mtick_f = float(_mtick)
+                _miron = (_fpx - _mtick_f) if _mbuy else (_fpx + _mtick_f)
+                await V.refresh_one_book(sym, _mleg)
+                _mb, _ma, _ = B.top(sym, _mleg)
+                _mref = (_ma if _mbuy else _mb) or 0.0
+                _can_m = (_ma is not None and _ma > 0 and _ma <= _miron) if _mbuy else (_mb is not None and _mb > 0 and _mb >= _miron)
+                if _can_m:
+                    _mlim_f = min(_mref * 1.0012, _miron) if _mbuy else max(_mref * 0.9988, _miron)
+                    _mlim_dec = Decimal(quantize_dec(_mlim_f, str(_mtick), up=not _mbuy)[0])
+                    if (float(_mlim_dec) < _fpx) if _mbuy else (float(_mlim_dec) > _fpx):
+                        _mord = entry_order_intent(intent, "opening", _mleg, qty, _mbuy, "IOC", persist=False)
+                        _mord["feePct"] = entry_order_fee(sym, _mleg, False)
+                        _mord["limitPx"] = float(_mlim_dec)
+                        if await _guard_write():
+                            _mextra = {"client_order_id": _mord["clientOrderId"]} if _mleg == "lt" else {}
+                            _mres = await V.order(sym, _mleg, qty, _mbuy, _mref, 0.0, False,
+                                                  pre_pos=_mpre, entry_limit=_mlim_dec, **_mextra)
+                            save_order_evidence(_mord, _mres, persist=False)
+                            if not await _guard_write():
+                                S.note("err", f"{sym} 并发补腿证据写入失败，暂停追加")
+                                intent["auditFailed"] = True
+                            S.save_async()
+                            _mf = finite((_mres or {}).get("filled"))
+                            _mpx = finite((_mres or {}).get("avgPx"))
+                            _miron_ok = (_mpx is not None and _mpx > 0 and ((_mpx < _fpx) if _mbuy else (_mpx > _fpx)))
+                            if (_guard_final(_mord, _mres) and not (_mres or {}).get("uncertain")
+                                    and (_mres or {}).get("ok") and _mf is not None
+                                    and abs(_mf - qty) <= dust_tol and _miron_ok):
+                                if _miss2:
+                                    r2, second, f2, px2 = _mres, _mord, _mf, _mpx
+                                else:
+                                    r1, first, f1, px1 = _mres, _mord, _mf, _mpx
+                                rescue_used = True
+                                hedge_ms = (time.perf_counter() - t_l1) * 1000.0
+                                tot_ms = (time.perf_counter() - t_start) * 1000.0
+                                S.note("fill", f"{sym} 并发缺腿秒补成功 {_mleg} {_mf:g} @ {_mpx:.4f} (免单腿)")
+                        else:
+                            intent["opening"].remove(_mord)
+            except Exception as _pretry_err:
+                S.note("err", f"{sym} 并发缺腿补单异常 {type(_pretry_err).__name__}")
+        q_filled = min(f1 or 0., f2 or 0.)
         iron_ok = (px1 is not None and px2 is not None and ((px1 < px2) if buy1 else (px2 < px1)))
         if (r1.get("uncertain") or r2.get("uncertain") or not first.get("terminal") or not second.get("terminal")
                 or not first.get("priceConfirmed") or not second.get("priceConfirmed")
                 or not first.get("quantityConfirmed") or not second.get("quantityConfirmed")
-                or not r1.get("ok") or not r2.get("ok") or not f1 or not f2 or abs(f1 - f2) > dust_tol or q_filled <= 0 or not iron_ok):
+                or not r1.get("ok") or not r2.get("ok") or not f1 or not f2 or max(abs(f1-f2),abs(f1-q_filled),abs(f2-q_filled)) > dust_tol or q_filled <= 0 or not iron_ok):
             await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, "并发双腿未同时足额成交")
             return
     else:
-        S.save_wal()
+        if not await _guard_dispatch(intent,leg1,leg2,buy1,qty,first_limit,hedge_limit,is_maker_track):
+            return
         t_l1 = time.perf_counter()
         try:
             entry_med_val = float(ev2["med"])
@@ -5670,14 +7609,14 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
                         sym, qty, buy1, leg2, dir_, va, vb, req_ob, pre1,
                         entry_med=entry_med_val, ref_leg2=ref2,
                         wait_sec_override=m_wait, require_dual_track=True,
-                        target_px_override=first_limit,
+                        target_px_override=first_limit, guard_limit=hedge_limit,
                     )
                 elif leg1 == "arcus":
                     r1 = await V.order_arcus_alo(
                         sym, qty, buy1, leg2, dir_, va, vb, req_ob, pre1,
                         entry_med=entry_med_val, ref_leg2=ref2,
                         wait_sec_override=m_wait, require_dual_track=True,
-                        target_px_override=first_limit,
+                        target_px_override=first_limit, guard_limit=hedge_limit,
                     )
                 else:
                     return
@@ -5688,7 +7627,8 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
                                    entry_limit=first_limit, **extra1_s)
             save_order_evidence(first, r1, persist=False)
         except Exception as err:
-            S.save_wal()
+            if not await _guard_write():
+                S.note("err",f"{sym} 开仓状态日志写入失败，需核实")
             await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, f"首腿回报异常 {type(err).__name__}")
             return
 
@@ -5696,12 +7636,14 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         first_filled = finite(r1.get("filled"))
         if (r1.get("uncertain") or not first.get("terminal") or not first.get("quantityConfirmed")
                 or first_filled is None or first_filled < 0 or (first_filled > 0 and not r1.get("ok"))):
-            S.save_wal()
+            if not await _guard_write():
+                S.note("err",f"{sym} 开仓状态日志写入失败，需核实")
             await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, "首腿成交量未确认")
             return
         if first_filled == 0:
             S.entryIntent = None
-            S.save_wal()
+            if not await _guard_write():
+                S.note("err",f"{sym} 开仓状态日志写入失败，需核实")
             S.save_async()
             if r1.get("ioc_miss"):
                 cool_s = mark_pair_backoff(sym, pk, "maker_miss")
@@ -5712,11 +7654,14 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
                 mark_pair_backoff(sym, pk, "reject", r1.get("reason") or "首腿拒单")
             return
 
-        hedge_qty = round(first_filled, q_cap)
+        hedge_qty,first_remainder=_guard_hedge_size(first_filled,qty,q_cap,qty_step)
+        if hedge_qty<min_q:
+            hedge_qty=0.
         q_filled = hedge_qty
         px1 = finite(r1.get("avgPx"))
-        if (not first.get("priceConfirmed") or hedge_qty <= 0 or abs(first_filled - hedge_qty) > dust_tol or hedge_qty > qty + dust_tol or not px1 or px1 <= 0 or
-                (Decimal(str(px1)) > first_limit if buy1 else Decimal(str(px1)) < first_limit)):
+        _px1_tol = max(Decimal("1e-7"), first_limit * Decimal("1e-6"))
+        if (not first.get("priceConfirmed") or hedge_qty <= 0 or first_filled > qty + dust_tol or hedge_qty > qty + dust_tol or not px1 or px1 <= 0 or
+                (Decimal(str(px1)) > first_limit + _px1_tol if buy1 else Decimal(str(px1)) < first_limit - _px1_tol)):
             await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, "首腿数量或价格无法安全对冲")
             return
         l2_bid, l2_ask, _ = B.top(sym, leg2)
@@ -5726,21 +7671,31 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         tick2_f = float(hedge_tick)
         iron_bound = (float(px1) - tick2_f) if buy2 else (float(px1) + tick2_f)
         if buy2 and l2_ask and l2_ask > 0:
-            exec_lim2 = min(max(h_lim_f, float(l2_ask) * 1.0004), iron_bound)
+            exec_lim2 = min(max(h_lim_f, float(l2_ask) * 1.0010), iron_bound)
         elif (not buy2) and l2_bid and l2_bid > 0:
-            exec_lim2 = max(min(h_lim_f, float(l2_bid) * 0.9996), iron_bound)
+            exec_lim2 = max(min(h_lim_f, float(l2_bid) * 0.9990), iron_bound)
         else:
             exec_lim2 = min(h_lim_f, iron_bound) if buy2 else max(h_lim_f, iron_bound)
         exec_lim2_dec = Decimal(quantize_dec(exec_lim2, str(hedge_tick), up=not buy2)[0])
+        rescue_used = (not l2_ask or exec_lim2_dec>hedge_limit) if buy2 else (
+            not l2_bid or exec_lim2_dec<hedge_limit)
         second = entry_order_intent(intent, "opening", leg2, q_filled, buy2, "IOC", persist=False)
         second["feePct"] = entry_order_fee(sym, leg2, False)
-        S.save_wal()
+        second["limitPx"]=float(exec_lim2_dec)
+        if not await _guard_write():
+            intent["opening"].remove(second)
+            await recover_entry(sym,pk,va,vb,pa0,pb0,buy_a,qty,"对冲日志失败，未发送第二腿")
+            return
         t_l2 = time.perf_counter()
         try:
             extra = {"client_order_id": second["clientOrderId"]} if leg2 == "lt" else {}
             r2 = await V.order(sym, leg2, q_filled, buy2, ref2_now, 0.0, False, pre_pos=pre2,
                                entry_limit=exec_lim2_dec, **extra)
-            save_order_evidence(second, r2)
+            save_order_evidence(second, r2,persist=False)
+            if not await _guard_write():
+                S.note("err",f"{sym} 成交证据写入失败，暂停追加")
+                intent["auditFailed"]=True
+            S.save_async()
         except Exception as err:
             await recover_entry(sym, pk, va, vb, pa0, pb0, buy_a, qty, f"对冲回报异常 {type(err).__name__}")
             return
@@ -5748,38 +7703,47 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         r2_filled_0 = finite((r2 or {}).get("filled")) or 0.0
         r2_reason = str((r2 or {}).get("reason") or "")
         if (r2_filled_0 < q_filled - dust_tol and "-4217" not in r2_reason and "-4218" not in r2_reason
-                and not (r2 or {}).get("uncertain")):
-            rem_h = round(q_filled - r2_filled_0, q_cap)
-            if rem_h > 0:
+                and _guard_final(second, r2)):
+            rem_h = _guard_cover_left(q_filled, r2_filled_0, qty_step)
+            if rem_h > 0 and rem_h >= min_q:
                 try:
                     await V.refresh_one_book(sym, leg2)
                     nb2, na2, _ = B.top(sym, leg2)
                     retry_ref = (na2 if buy2 else nb2) or ref2_now
                     can_iron_retry = (na2 is not None and na2 <= iron_bound) if buy2 else (nb2 is not None and nb2 >= iron_bound)
                     if can_iron_retry:
-                        retry_lim_f = min(retry_ref * 1.0006, iron_bound) if buy2 else max(retry_ref * 0.9994, iron_bound)
+                        retry_lim_f = min(max(float(exec_lim2_dec) + tick2_f, retry_ref * 1.0015), iron_bound) if buy2 else max(min(float(exec_lim2_dec) - tick2_f, retry_ref * 0.9985), iron_bound)
                         retry_lim_dec = Decimal(quantize_dec(retry_lim_f, str(hedge_tick), up=not buy2)[0])
-                        second_r = entry_order_intent(intent, "opening", leg2, rem_h, buy2, "IOC")
+                        second_r = entry_order_intent(intent, "opening", leg2, rem_h, buy2, "IOC", persist=False)
                         second_r["feePct"] = entry_order_fee(sym, leg2, False)
+                        second_r["limitPx"]=float(retry_lim_dec)
+                        if not await _guard_write():
+                            intent["opening"].remove(second_r)
+                            await recover_entry(sym,pk,va,vb,pa0,pb0,buy_a,qty,"补腿日志失败，未重发")
+                            return
+                        rescue_used=True
                         extra_r = {"client_order_id": second_r["clientOrderId"]} if leg2 == "lt" else {}
                         S.note("sys", f"🔒{sym} 对冲补锁重试(严守低买高卖): {leg2} {'买' if buy2 else '卖'} {rem_h} 限价 {retry_lim_dec}")
                         r2b = await V.order(sym, leg2, rem_h, buy2, retry_ref, 0.0, False,
                                             pre_pos=(pre2 + (r2_filled_0 if buy2 else -r2_filled_0)),
                                             entry_limit=retry_lim_dec, **extra_r)
-                        save_order_evidence(second_r, r2b)
+                        save_order_evidence(second_r, r2b,persist=False)
+                        if not await _guard_write():
+                            S.note("err",f"{sym} 成交证据写入失败，暂停追加")
+                            intent["auditFailed"]=True
+                        S.save_async()
                         f2b = finite((r2b or {}).get("filled")) or 0.0
                         px2b = finite((r2b or {}).get("avgPx"))
-                        if f2b > 0 and px2b and px2b > 0:
+                        if _guard_final(second_r, r2b) and f2b > 0 and px2b and px2b > 0:
                             px2a = finite((r2 or {}).get("avgPx")) or px2b
-                            tot_f2 = round(r2_filled_0 + f2b, q_cap)
+                            tot_f2 = float(Decimal(str(r2_filled_0)) + Decimal(str(f2b)))
                             avg_px2 = (r2_filled_0 * px2a + f2b * px2b) / tot_f2
-                            r2 = dict(r2 or {}, ok=True, filled=tot_f2, avgPx=avg_px2, uncertain=False)
-                            second["terminal"] = True
-                            second["priceConfirmed"] = True
-                            second["quantityConfirmed"] = True
+                            r2 = dict(r2, ok=True, filled=tot_f2, avgPx=avg_px2, uncertain=False)
+                            # Both components were checked individually. Do not overwrite the raw receipt.
+                            second = dict(second, priceConfirmed=True, quantityConfirmed=True, terminal=True)
                             exec_lim2_dec = max(exec_lim2_dec, retry_lim_dec) if buy2 else min(exec_lim2_dec, retry_lim_dec)
-                except Exception:
-                    pass
+                except Exception as retry_error:
+                    S.note("err", f"{sym} 补腿结果待核对 {type(retry_error).__name__}")
         hedge_ms = (time.perf_counter() - t_l2) * 1000.0
         tot_ms = (time.perf_counter() - t_start) * 1000.0
 
@@ -5837,11 +7801,23 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         entryVia=entry_via, entryFeesEstimateU=entry_fees_u, track=("maker" if is_maker_track else "taker"),
         trackLabel=track_lbl, note=pos_note, concurrent=is_conc, live=True,
     )
+    new_pos.update(_guard_account(intent,leg1,buy1,px1,px2,hedge_limit,rescue_used))
+    if first_remainder:
+        new_pos.update(entryAuditRequired=True,entryRemainder=dict(
+            venue=leg1,isBuy=buy1,quantity=first_remainder,fillPrice=px1,opening=intent["opening"]))
+        S.note("err",f"{sym} 已对冲 {q_filled:g}，{leg1} 余量 {first_remainder:g} 低于共同步长，暂停新增并待核实")
+    if intent.get("auditFailed"):
+        new_pos["entryAuditRequired"]=True
+    if new_pos["emergencyHedge"]:
+        pos_note += " 应急配平，停止追加"
+        new_pos["note"]=pos_note
+        S.note("err",f"{sym} 应急配平，原对冲限价 {hedge_limit} 实际 {px2}，不再追加")
     if (dir_ == "L" and px_a > px_b) or (dir_ == "S" and px_b > px_a):
         inverted_target_bp(new_pos, S.cfg, sym_bp_scale(sym), "entry")
-    S.entryIntent = None
+    new_pos["entryIntentId"]=intent["id"]
     S.positions.append(new_pos)
-    S.save_wal()
+    if not await _guard_commit_entry(intent,new_pos):
+        S.note("err",f"{sym} 底仓状态或日志未确认，停止追加")
     S.cool = now_ms() + 2500
     S.note(
         "fill",
@@ -5850,103 +7826,22 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
     )
     S.save()
 
-    # v6.2 Fast Iceberg Follow-up Slices (Slices 2..N within 1000ms budget, zero-sleep pipeline!)
-    if slices > 1:
-        t_ice = time.perf_counter()
-        slices_done = 1
-        for s_idx in range(2, slices + 1):
-            elapsed_ms = (time.perf_counter() - t_ice) * 1000.0
-            if elapsed_ms >= 1000.0:
-                S.note("sys", f"🧊{sym} 冰山切片达到1000ms预算 ({elapsed_ms:.0f}ms)，保留已建安全仓位 ({slices_done}/{slices}批 · {new_pos['N']:.0f}U)")
-                break
-            ev_s = eval_sym_pair(sym, va, vb, now_ms(), slice_N, strict_age_ms=EXEC_FRESH_MS)
-            if (not ev_s or ev_s["dir"] != dir_ or not ev_s["depOk"] or ev_s["boundBlocked"]
-                    or float(ev_s["netDev"]) < req_net or max(abs(ev_s["midSpr"]), abs(ev_s["dev"])) > max_ob):
-                S.note("sys", f"🧊{sym} 第{s_idx}/{slices}批价差已收窄，停止续打，保留已建安全仓位 ({slices_done}/{slices}批 · {new_pos['N']:.0f}U)")
-                break
-            if not is_maker_track and float(ev_s["dev"]) < req_ob:
-                S.note("sys", f"🧊{sym} 第{s_idx}/{slices}批偏离回落，停止续打 ({slices_done}/{slices}批 · {new_pos['N']:.0f}U)")
-                break
-            s_ref_a, s_ref_b = float(ev_s["vwapA"]), float(ev_s["vwapB"])
-            s_marg_a, s_marg_b = float(ev_s["margA"]), float(ev_s["margB"])
-            s_mid = (s_ref_a + s_ref_b) / 2.0
-            s_qty, s_min_q, s_q_dec = V.calc_qty(sym, va, vb, slice_N, s_mid)
-            if s_qty < s_min_q:
-                break
-            s_ref1, s_marg1 = (s_ref_a, s_marg_a) if leg1 == va else (s_ref_b, s_marg_b)
-            s_ref2, s_marg2 = (s_ref_b, s_marg_b) if leg2 == vb else (s_ref_a, s_marg_a)
-            s_limits = entry_price_limits(buy1, s_marg1, s_marg2, s_ref2, hedge_tick,
-                                          req_net + float(ev_s["feeBp"]), base_slip)
-            if s_limits is None:
-                break
-            s_l1_lim, s_l2_lim = s_limits
-            cur_a = new_pos["qty"] if dir_ == "L" else -new_pos["qty"]
-            cur_b = -cur_a
-            s_pre1 = cur_a if leg1 == va else cur_b
-            s_pre2 = cur_b if leg2 == vb else cur_a
-            if "xyz" in (leg1, leg2):
-                # v7.5 Serial HL-xyz first on Iceberg follow-up slice too
-                try:
-                    sr1 = await V.order(sym, leg1, s_qty, buy1, s_ref1, 0.0, False, pre_pos=s_pre1, entry_limit=s_l1_lim)
-                except Exception:
-                    sr1 = {"ok": False, "filled": 0.0}
-                sf1_pre = finite((sr1 or {}).get("filled")) if isinstance(sr1, dict) else 0.0
-                if not sf1_pre or sf1_pre <= 0:
-                    S.note("sys", f"🧊{sym} 第{s_idx}批 HL-xyz 减速带未成，零敞口停止续打 ({slices_done}/{slices}批)")
-                    break
-                try:
-                    sr2 = await V.order(sym, leg2, round(sf1_pre, min(s_q_dec, 4)), buy2, s_ref2, 0.0, False, pre_pos=s_pre2, entry_limit=s_l2_lim)
-                except Exception as err:
-                    sr2 = {"ok": False, "filled": 0.0, "reason": str(err)}
-            else:
-                # v7.4 Parallel Iceberg Follow-up Slice: fire both legs simultaneously (cuts Slice 2 latency in half!)
-                sr1, sr2 = await asyncio.gather(
-                    V.order(sym, leg1, s_qty, buy1, s_ref1, 0.0, False, pre_pos=s_pre1, entry_limit=s_l1_lim),
-                    V.order(sym, leg2, s_qty, buy2, s_ref2, 0.0, False, pre_pos=s_pre2, entry_limit=s_l2_lim),
-                    return_exceptions=True,
-                )
-            sf1 = finite(sr1.get("filled")) if isinstance(sr1, dict) else 0.0
-            sf2 = finite(sr2.get("filled")) if isinstance(sr2, dict) else 0.0
-            s_px1 = finite(sr1.get("avgPx")) if isinstance(sr1, dict) else None
-            s_px2 = finite(sr2.get("avgPx")) if isinstance(sr2, dict) else None
-            sf1, sf2 = sf1 or 0.0, sf2 or 0.0
-            sq_cap = min(s_q_dec, 4)
-            s_dust = max(10 ** (-min(s_q_dec, 3)), 0.002)
-            if sf1 <= 0 and sf2 <= 0:
-                S.note("sys", f"🧊{sym} 第{s_idx}批并发双腿未成交，停止续打，保留已建仓位 ({slices_done}/{slices}批)")
-                break
-            if abs(sf1 - sf2) > s_dust or not s_px1 or not s_px2 or sf1 <= 0 or sf2 <= 0:
-                # Only the small unhedged difference goes to Single-Leg TP/SL guard; Slice 1 remains safely hedged!
-                if sf1 > sf2 + s_dust:
-                    diff_q = round(sf1 - sf2, sq_cap)
-                    await _handoff_single_leg(sym, va, vb, leg1, diff_q if buy1 else -diff_q,
-                                              {"id": f"{sym}-sl{s_idx}-{now_ms()}", "opening": [{"venue": leg1, "avgPx": s_px1}]},
-                                              f"冰山第{s_idx}批并发单腿")
-                elif sf2 > sf1 + s_dust:
-                    diff_q = round(sf2 - sf1, sq_cap)
-                    await _handoff_single_leg(sym, va, vb, leg2, diff_q if buy2 else -diff_q,
-                                              {"id": f"{sym}-sl{s_idx}-{now_ms()}", "opening": [{"venue": leg2, "avgPx": s_px2}]},
-                                              f"冰山第{s_idx}批并发单腿")
-                S.note("err", f"🧊{sym} 第{s_idx}批并发未完全配平({sf1}/{sf2})，小额差量已移交单腿守护，已建仓位不受影响")
-                break
-            s_hq = round(min(sf1, sf2), sq_cap)
-            # Merge successful slice into new_pos with weighted averages
-            s_px_a = float(s_px1) if leg1 == va else float(s_px2)
-            s_px_b = float(s_px2) if leg2 == vb else float(s_px1)
-            old_q = float(new_pos["qty"])
-            tot_q = round(old_q + s_hq, q_cap)
-            new_pos["pxA"] = (float(new_pos["pxA"]) * old_q + s_px_a * s_hq) / tot_q
-            new_pos["pxB"] = (float(new_pos["pxB"]) * old_q + s_px_b * s_hq) / tot_q
-            new_pos["qty"] = tot_q
-            new_pos["N"] = round(tot_q * ((new_pos["pxA"] + new_pos["pxB"]) / 2.0), 2)
-            new_pos["inS"] = (new_pos["pxA"] / new_pos["pxB"] - 1.0) * 1e4
-            s_fee_u = s_hq * (s_px1 * venue_fee_pct(leg1, sym) + s_px2 * venue_fee_pct(leg2, sym)) / 100.0
-            new_pos["entryFeesEstimateU"] = float(new_pos.get("entryFeesEstimateU") or 0.0) + s_fee_u
-            slices_done += 1
-            ice_ms = (time.perf_counter() - t_ice) * 1000.0
-            new_pos["openMs"] = round(tot_ms + ice_ms, 1)
-            S.note("fill", f"🧊{sym} 冰山第{s_idx}/{slices}批极速补齐 ({ice_ms:.0f}ms) | 合并 {tot_q} (~{new_pos['N']:.0f}U) 均价 {va}@{new_pos['pxA']:.3f}/{vb}@{new_pos['pxB']:.3f}")
-            S.save()
+    if (slices > 1 and not new_pos.get("emergencyHedge") and not new_pos.get("entryAuditRequired")
+            and _guard_delta(intent,va,vb,*_guard_signed(new_pos))):
+        # A maker entry is followed by IOC orders. Recompute the taker thresholds and slow-venue order.
+        next1 = next((v for v in ("xyz","ondo","lt") if v in (va,vb)),leg1)
+        next2 = vb if next1==va else va
+        if next2==leg2:
+            next_tick=hedge_tick
+        elif next2=="xyz":
+            next_tick=Decimal(".01")
+        elif next2=="lt":
+            next_tick=Decimal(1).scaleb(-int(specs[next2][sym]["px_dec"]))
+        else:
+            next_tick=specs[next2][sym]["tick"]
+        await _guard_followups(new_pos,slices,N,next1,next2,buy_a if next1==va else buy_b,next_tick,
+                               pair_entry_req_ob(sym,va,vb,float(S.cfg["openBp"])),
+                               float(S.cfg["minProfitBp"])*sc,max_ob,base_slip)
     # Immediately refresh involved wallets so next concurrent slot sees exact remaining available margin!
     try:
         await V.read_pos_pair(sym, va, vb)
@@ -5988,9 +7883,19 @@ def pause_close(p, message, cooldown_sec: float = 6.0):
 def apply_close_receipt(attempt, receipt):
     if not isinstance(receipt, dict):
         return
-    for k in ("oid", "clientOrderId"):
-        if receipt.get(k) is not None:
-            attempt[k] = receipt[k]
+    if (receipt.get("venue",attempt.get("venue"))!=attempt.get("venue")
+            or receipt.get("isBuy",attempt.get("isBuy")) is not attempt.get("isBuy")
+            or receipt.get("requestedQty",attempt["requestedQty"])!=attempt["requestedQty"]):
+        return
+    for k in ("oid","clientOrderId"):
+        if (attempt.get(k) not in (None,"") and receipt.get(k) not in (None,"")
+                and str(attempt[k])!=str(receipt[k])):
+            return
+    for k in ("oid","clientOrderId"):
+        if receipt.get(k) not in (None,""):
+            attempt[k]=receipt[k]
+    if receipt.get("uncertain") or receipt.get("quantityConfirmed") is False:
+        return
     qty = finite(receipt.get("filled"))
     known_zero = qty == 0 and receipt.get("terminal") is True and not receipt.get("uncertain")
     if (not known_zero and receipt.get("quantityConfirmed") is not True) or qty is None or qty < 0 or qty > attempt["requestedQty"]:
@@ -6017,7 +7922,11 @@ async def submit_close_leg(p, journal, venue, position, qty, price, slip, maker=
         attempt["clientOrderId"] = secrets.randbelow((1 << 40) - 1) + 1
     journal["orders"].append(attempt)
     journal["retryAt"] = now_ms() + 3000
-    S.save_wal()  # <0.3ms atomic WAL before giving control to a venue.
+    if p.get("closing") is not journal or not await _guard_write():
+        attempt.update(notSent=True,terminal=True,quantityConfirmed=True,error="close_wal")
+        pause_close(p,"平仓记录写入失败，未发出这笔委托")
+        S.save_async()
+        return attempt
     try:
         if maker:
             receipt = await maker()
@@ -6030,7 +7939,8 @@ async def submit_close_leg(p, journal, venue, position, qty, price, slip, maker=
         apply_close_receipt(attempt, receipt)
     except Exception as err:
         attempt["error"] = type(err).__name__
-    S.save_wal()
+    if not await _guard_write():
+        pause_close(p,"平仓回执写入失败，保留委托待核对")
     S.save_async()
     if not attempt["terminal"]:
         pause_close(p, "订单终态待核实，已暂停新开仓")
@@ -6039,7 +7949,7 @@ async def submit_close_leg(p, journal, venue, position, qty, price, slip, maker=
 
 async def refresh_close_receipts(p, journal):
     for attempt in journal["orders"]:
-        if attempt["terminal"] and (not attempt["filled"] or attempt["avgPx"] is not None):
+        if attempt.get("quantityConfirmed") and attempt["terminal"] and (not attempt["filled"] or attempt["avgPx"] is not None):
             continue
         if not (attempt.get("oid") or attempt.get("clientOrderId")):
             continue
@@ -6112,6 +8022,8 @@ async def review_close_prices():
     await refresh_close_receipts(basis, journal)
     fields = priced_close(basis, journal)
     if fields["u"] is not None:
+        fields["u"]=round(fields["u"]+float(rec.get("fundingU") or 0),8)
+        if rec.get("N"):fields["bp"]=round(fields["u"]*1e4/rec["N"],2)
         rec.update(fields)
         rec.pop("pendingCloseBasis")
         rec.pop("checkPriceAt")
@@ -6160,7 +8072,12 @@ async def finish_close(p, journal):
                   uBal=balance,
                   reason=journal["reason"], entryVia=p.get("entryVia") or "IOC", live=True,
                   track=p.get("track") or "taker", trackLabel=p.get("trackLabel") or "主轨·吃单",
-                  note=p.get("note") or "", closeOrders=journal["orders"], **fields)
+                  note=p.get("note") or "", entryPriceA=p.get("pxA"),entryPriceB=p.get("pxB"),
+                  entryVenueA=va,entryVenueB=vb,entryBuyA=p.get("dir")=="L",entryPriceSource="持仓均价",
+                  entryFeesEstimateU=p.get("entryFeesEstimateU"),closeOrders=journal["orders"], **fields)
+    record.update(entryClass=p.get("entryClass","legacy"),entryRemainder=p.get("entryRemainder"),
+                  emergencyHedge=bool(p.get("emergencyHedge")),execution=p.get("execution"),
+                  batchHistory=p.get("batchHistory",[]))
     if net is None and any(o["filled"] and o["avgPx"] is None and (o.get("oid") or o.get("clientOrderId")) for o in journal["orders"]):
         basis = {k: p[k] for k in ("sym", "dir", "qty", "N", "a", "b", "pxA", "pxB", "feeBp", "entryFeesEstimateU", "inSlipBp") if k in p}
         record["pendingCloseBasis"] = dict(basis, signal=journal.get("signal"))
@@ -6185,6 +8102,9 @@ async def finish_close(p, journal):
 
 async def close_pair_trade(p: dict, reason: str, est_bp_net: float = 0.0, min_req_bp: float | None = None):
     if not p:
+        return
+    if S.entryIntent and S.entryIntent.get("baseId") == p["id"]:
+        _guard_notice(p["sym"], p["a"], "追加核对中，禁止混用底仓")
         return
     sym, va, vb = p["sym"], p["a"], p["b"]
     if reason != "一键全平" and time.time() < float(p.get("closeRetryAfter") or 0):
@@ -6212,17 +8132,17 @@ async def close_pair_trade(p: dict, reason: str, est_bp_net: float = 0.0, min_re
         journal = dict(reason=reason, floor=min_req_bp, signal=p.get("liveSpr"), urgent=urgent,
                        orders=[], retryAt=0)
     expected = p["qty"] if p["dir"] == "L" else -p["qty"]
-    if any(cur * orig < 0 or abs(cur) > abs(orig) + 1e-12 for cur, orig in ((pa, expected), (pb, -expected))):
+    if any(cur * orig < 0 or abs(cur) > abs(orig) + 1e-10 for cur, orig in ((pa, expected), (pb, -expected))):
         pause_close(p, "当前仓位与本笔归属冲突，需要核实")
         return
     if pa == 0 and pb == 0:
-        for order in journal["orders"]:
-            if not order.get("terminal"):
-                req_q = float(order.get("requestedQty") or 0.0)
-                age_ms = now_ms() - int(order.get("sentAt") or 0)
-                if req_q < 1e-4 or (not order.get("oid") and age_ms > 60_000):
-                    order["terminal"] = True
-        if any(not order["terminal"] for order in journal["orders"]):
+        # A zero position cannot establish order finality.
+
+
+
+
+
+        if any(not order.get("terminal") or not order.get("quantityConfirmed") for order in journal["orders"]):
             p["closing"] = journal
             journal["retryAt"] = now_ms() + 10000
             pause_close(p, "两所仓位为零，仍有未确认终态的平仓订单")
@@ -6245,7 +8165,7 @@ async def close_pair_trade(p: dict, reason: str, est_bp_net: float = 0.0, min_re
     if not balanced:
         venue, pos = (va, pa) if abs(pa) > abs(pb) else (vb, pb)
         outstanding = [o for o in journal["orders"] if o["venue"] == venue and not o["terminal"]]
-        if outstanding and ((pa != 0 and pb != 0) or len(outstanding) >= 2 or any(o.get("safetyRetry") for o in journal["orders"]
+        if outstanding and (S.loss.get("flatten18")=="pending" or (pa != 0 and pb != 0) or len(outstanding) >= 2 or any(o.get("safetyRetry") for o in journal["orders"]
                 if o["venue"] == venue and o["sentAt"] >= outstanding[0]["sentAt"])):
             pause_close(p, "单腿减仓已发，等待交易所确认后继续")
             return
@@ -6276,7 +8196,7 @@ async def close_pair_trade(p: dict, reason: str, est_bp_net: float = 0.0, min_re
         await submit_close_leg(p, journal, venue, pos, float(unmatched), price, 35.0)
         return
 
-    if any(not order["terminal"] for order in journal["orders"]):
+    if any(not order.get("terminal") or not order.get("quantityConfirmed") for order in journal["orders"]):
         pause_close(p, "当前仓量已配对，等待既有平仓委托终态")
         return
     qty = min(abs(pa), abs(pb))
@@ -6451,7 +8371,8 @@ LAST_ORPHAN_CHK = 0
 
 async def tick(t: int):
     global LAST_ORPHAN_CHK
-    if S.busy:
+    if S.loss.get("flatten18")=="pending":return
+    if S.busy or getattr(S,"_quarantine",False):
         return
     S.busy = True
     try:
@@ -6460,7 +8381,7 @@ async def tick(t: int):
             await resolve_entry_intent()
             t = now_ms()
         # manage_single_legs() runs in independent single_leg_guard_loop() (200ms, never starved by slow opens)
-        # v5.2 Periodic Orphan Watchdog (every 5s): neutralizes any freak stray single-leg fill within seconds!
+        # Unknown inventory is never liquidated by the watchdog.
         if S.mode == "live" and V.ready and (t - LAST_ORPHAN_CHK >= 5000):
             LAST_ORPHAN_CHK = t
             if any_open_positions():
@@ -6738,6 +8659,7 @@ async def tick(t: int):
                 td_lbl = f" 距{top_m['trapDistBp']:.1f}bp" if float(top_m.get("trapDistBp") or 0.0) > 0.05 else " BBO"
                 LIVE["signal"] = pos_prefix + f"0%埋伏 {top_m['sym']} ({VENUE_SHORT[top_m['makerLeg']]}{td_lbl})"
                 CONF.update(sym=None, pk=None, dir=None, t0=0, n=0)
+                top_m["_scanAt"]=t
                 await open_pair_trade(top_m, track="maker")
                 return
             if dual_on and len(S.positions) >= maker_slot_cap():
@@ -6763,6 +8685,7 @@ async def tick(t: int):
         n_need = max(2, int(round(need / TICK_SEC))) if need > 0 else 1
         if need <= 0 or (el >= need and CONF["n"] >= n_need):
             CONF.update(sym=None, pk=None, dir=None, t0=0, n=0)
+            top_c["_scanAt"]=t
             await open_pair_trade(top_c, track="taker")
     except Exception:
         log.error(traceback.format_exc())
@@ -6771,23 +8694,31 @@ async def tick(t: int):
 
 
 async def engine():
+    review_task=None
+    async def review():
+        try: await review_close_prices()
+        except Exception as err: log.warning("Deferred close-price reconciliation: %s",type(err).__name__)
     last_save = 0
+    last_scan = 0.
     while True:
         try:
             await asyncio.wait_for(BOOK_WAKE.wait(), timeout=TICK_SEC)
         except asyncio.TimeoutError:
             pass
         BOOK_WAKE.clear()
-        await asyncio.sleep(0.012)
+        remaining = .035 - (time.perf_counter()-last_scan)
+        await asyncio.sleep(max(0.,remaining))
+        last_scan = time.perf_counter()
         t = now_ms()
         if V.ready and V.startup_snapshot_ready:
             await tick(t)
         if t - last_save > 25_000:
-            if V.ready and V.startup_snapshot_ready and not S.busy:
-                try:
-                    await review_close_prices()
-                except Exception as err:
-                    log.warning("Deferred close-price reconciliation: %s", type(err).__name__)
+            if V.ready and V.startup_snapshot_ready and not S.busy and not getattr(S,"_quarantine",False) and (review_task is None or review_task.done()):
+                review_task=asyncio.create_task(review())
+
+
+
+
             S.save()
             last_save = t
 
@@ -6876,11 +8807,14 @@ def loss_view():
     return dict(
         limitUsd=S.loss.get("limitUsd", 5.0),
         triggered=bool(S.loss.get("triggered")),
+        triggeredAt=S.loss.get("triggeredAt"),triggeredLoss=S.loss.get("triggeredLoss"),
+        flatten18=S.loss.get("flatten18"),detail18=S.loss.get("detail18"),
         ready=bool(S.loss.get("ready")),
         stale=not last or (now_ms() - last.get("t", 0) > EQUITY_MAX_AGE_MS),
         anomaly=S.loss.get("anomaly"),
         netLoss=S.loss.get("netLoss", 0.0),
-        baselineTotal=base.get("total"),
+        baselineTotal=base.get("total"),baselineAt=base.get("t"),
+        baseWallets=[w for w in ACTIVE_WALLETS if w in base],equityWallets=list(ACTIVE_WALLETS),
         equityTotal=last.get("total"),
         equityArcus=last.get("arcus"),
         equityHl=last.get("hl"),
@@ -6919,6 +8853,26 @@ _VERIFIED_ROUND_NANOS = {
 }
 
 
+def dashboard_receipts(payload):
+    # Display-only supplement for archived exchange fills missing from the strategy ledger.
+    history=payload["recoveries"]
+    if not any(x.get("sym")=="AMD" and ("ondo" in str(x.get("pk","")).lower() or "Ondo" in str(x.get("pair",""))) and
+               (abs((x.get("t") or 0)-1796913688772)<60000 or abs((x.get("resolvedAt") or x.get("t") or 0)-1797100491547)<60000)
+               for x in history+payload["trades"]):
+        history.append(dict(id="ondo-amd-1797100491547",sym="AMD",pk="Ondo",qty=.01,t=1796913688772,resolvedAt=1797100491547,
+            phase="closed",flatVerified=True,billSource="exchange_api",externalClose=True,
+            opening=[dict(venue="ondo",isBuy=True,avgPx=437.95,filled=.01,terminal=True)],
+            closing=[dict(venue="ondo",isBuy=False,avgPx=423.81,filled=.01,terminal=True)],
+            recoverySettlement=dict(openingNano=4379500000,closingNano=4238100000,feeNano=4309000),
+            fundingU=-.001951,pnlVerifiedNano=-147660000,u=-.14766,
+            reason="独立余仓 · 买 0.01 × 437.95，卖 0.01 × 423.81，已含 52 笔资金费"))
+    for x in payload["trades"]:
+        if (x.get("t"),x.get("sym"),x.get("pk"),x.get("manualArchive"))==(1797100491971,"NVDA","arcus_lt","anth-rc6b-20261213-nvda-amd") and x.get("pnlVerifiedNano") is None:
+            x.update(partialNetU=.053172144,partialFundingU=.055951,knownFeesU=.014970961,
+                hold=1797100491971-1796849651622,openingAmounts=[71.753019785,71.769123],
+                reason="手动平仓 · Arcus −1.481785（含费），LT +1.479006，LT 资金费 +0.055951。缺 Arcus 资金费，未计入已核汇总")
+    return payload
+
 def dashboard_trade_rows(trades):
     """Add verified settlement to a copy for the authenticated API, never to bot state."""
     def key(row):
@@ -6930,8 +8884,11 @@ def dashboard_trade_rows(trades):
             k = key(row)
             counts[k] = counts.get(k, 0) + 1
     result = []
-    for row in trades[-200:]:
+    for row in trades:
         copy_row = dict(row)
+        saved = {(1796102909674, 'GOOGL', 'lt_aster'): [296.4, 296.98, '开仓日志 · 三位小数'], (1796214608730, 'META', 'arcus_lt'): [647.63, 648.23, '开仓日志 · 三位小数'], (1796221804817, 'AMZN', 'arcus_lt'): [266.19, 266.537, '开仓日志 · 三位小数'], (1796234430776, 'TSLA', 'arcus_lt'): [422.65, 422.81, '开仓日志 · 三位小数'], (1796299379773, 'NVDA', 'arcus_lt'): [150.03, 150.179, '开仓日志 · 三位小数'], (1796309120706, 'QQQ', 'arcus_lt'): [667.1, 667.32, '开仓日志 · 三位小数'], (1796310995545, 'AMZN', 'lt_aster'): [258.277, 258.699, '开仓日志 · 三位小数'], (1796336990845, 'NVDA', 'arcus_lt'): [149.66, 149.784, '开仓日志 · 三位小数'], (1796351972517, 'QQQ', 'lt_aster'): [667.7, 669.53, '开仓日志 · 三位小数'], (1796358299559, 'SPY', 'lt_aster'): [732.87, 734.77, '开仓日志 · 三位小数'], (1796363741687, 'TSLA', 'arcus_lt'): [425.16, 425.23, '开仓日志 · 三位小数'], (1796400860064, 'SPY', 'arcus_lt'): [730.88, 730.75, '开仓日志 · 三位小数'], (1796401652621, 'AAPL', 'lt_aster'): [351.047, 351.68, '开仓日志 · 三位小数'], (1796426384990, 'AMD', 'arcus_aster'): [446.85, 448.28, '开仓日志 · 三位小数'], (1796482603311, 'MSTR', 'arcus_lt'): [55.63, 55.71, '开仓日志 · 三位小数'], (1796492511467, 'SPY', 'arcus_lt'): [724.19, 723.94, '开仓日志 · 三位小数'], (1796572849459, 'NVDA', 'lt_aster'): [140.425, 140.31, '两批合并日志 · 三位小数'], (1796586918662, 'MSTR', 'arcus_edgex'): [58.755, 59.2, '两批合并日志 · 三位小数'], (1796601630928, 'CRCL', 'xyz_aster'): [43.7, 43.75, '开仓日志 · 三位小数'], (1796605240511, 'AMZN', 'arcus_edgex'): [252.69, 253.55, '开仓日志 · 三位小数'], (1796648230623, 'MU', 'arcus_lt'): [720.12, 720.66, '开仓日志 · 三位小数'], (1796662932947, 'SPCX', 'arcus_lt'): [132.28, 132.21, '开仓日志 · 三位小数'], (1796672489273, 'ANT', 'arcus_lt'): [126.02, 125.99, '开仓日志 · 三位小数'], (1796759705977, 'SPCX', 'aster_bp'): [135.39, 135.0, '开仓日志 · 三位小数'], (1796763698694, 'SPCX', 'aster_bp'): [135.3, 135.0, '开仓日志 · 三位小数'], (1796800127383, 'NVDA', 'lt_bp'): [128.97, 128.6, '开仓日志 · 三位小数'], (1796844006168, 'NBIS', 'arcus_lt'): [96.89, 96.99, '开仓日志 · 三位小数'], (1796847608476, 'NVDA', 'arcus_aster'): [132.92, 133.11, '开仓日志 · 三位小数'], (1796851592360, 'QQQ', 'aster_ondo'): [651.84, 650.03, '两批合并日志 · 三位小数'], (1796851972745, 'NBIS', 'arcus_lt'): [95.87, 95.91, '开仓日志 · 三位小数'], (1796852454802, 'AMD', 'arcus_bp'): [424.77, 426.76, '两批合并日志 · 三位小数'], (1796854979100, 'SKHY', 'arcus_lt'): [133.35, 133.29, '开仓日志 · 三位小数'], (1796869512521, 'SNDK', 'aster_bp'): [94.41, 94.16, '两批合并日志 · 三位小数'], (1796898221698, 'SNDK', 'arcus_lt'): [94.23, 94.247, '开仓日志 · 三位小数'], (1796909582480, 'HOOD', 'lt_ondo'): [73.02, 73.19, '开仓日志 · 三位小数'], (1796913090708, 'ANT', 'lt_aster'): [120.33, 120.45, '开仓日志 · 三位小数'], (1796913377921, 'NBIS', 'lt_ondo'): [95.69, 95.21, '开仓日志 · 三位小数'], (1796914450330, 'SPCX', 'lt_bp'): [142.05, 141.71, '开仓日志 · 三位小数'], (1796918647065, 'SPY', 'arcus_aster'): [711.91, 713.42, '开仓日志 · 三位小数'], (1797008731655, 'MU', 'lt_aster'): [757.62, 759.33, '开仓日志 · 三位小数'], (1797100491971, 'NVDA', 'arcus_lt'): [130.61, 130.727, '持仓快照'], (1797173837838, 'ANT', 'lt_aster'): [118.34, 118.45, '持仓快照']}.get(key(row))
+        if saved and counts.get(key(row))==1 and not row.get("entryPriceA"):
+            copy_row.update(entryPriceA=saved[0],entryPriceB=saved[1],entryPriceSource=saved[2])
         k = key(copy_row)
         if copy_row.get("live") and counts.get(k) == 1 and k in _VERIFIED_ROUND_NANOS:
             copy_row["pnlVerifiedNano"] = _VERIFIED_ROUND_NANOS[k]
@@ -6942,6 +8899,215 @@ def dashboard_trade_rows(trades):
 
 def _serialize_state_payload(payload: dict) -> str:
     return json.dumps(redact_tree(payload), ensure_ascii=False)
+
+
+# RC7 candidate - no direct execution of any trades in this module
+def _audit_view():
+    rows=[]
+    def add(kind,p):
+        if not isinstance(p,dict):
+            raise ValueError("bad record")
+        r={k:p[k] for k in ("sym","pk","a","b","vid","qty","phase","pendingCheck","t","u","accountingStatus","entryAuditRequired","reconcileRequired","emergencyHedge") if isinstance(p.get(k),(str,int,float,bool))}
+        r["kind"]=kind
+        if kind=="单腿":
+            r.update(buy=p.get("buy"),guardSince=p.get("opened_at"),stopBp=p.get("sl_bp",-15),
+                     maxSec=p.get("max_sec",180),armed=bool(p.get("armed")),exitPending=bool(p.get("pendingExit")))
+        if kind in ("待核对","仓位差异","单腿","开仓中"):
+            r["snapshots"]=[]
+            for v in dict.fromkeys([p.get("a"),p.get("b"),p.get("vid")]):
+                if not v:continue
+                try:
+                    w=venue_wallet(v)
+                    if not wallet_snapshot_fresh(w):raise ValueError()
+                    sym=p["sym"]
+                    q=cached_pos(sym,v)
+                    pos=WAL[w]["pos"].get((sym,v) if w=="hl" else sym) or {}
+                    px=finite(pos.get("entry"))
+                    item=dict(venue=v,qty=q,entry=px,ts=WAL[w]["t"])
+                    r["snapshots"].append(item)
+                    if q and px and px>0 and B.fresh(sym,v,now_ms()):
+                        top=B.top(sym,v)
+                        mark=top[0 if q>0 else 1]
+                        if finite(mark) and mark>0:
+                            item.update(mark=mark,bp=(mark/px-1)*10000*(1 if q>0 else -1),gross=(mark-px)*q)
+                except Exception:
+                    if not any(x["venue"]==v for x in r["snapshots"]):
+                        r["snapshots"].append(dict(venue=v,qty=None))
+        if kind in ("待核对","开仓中") and isinstance(p.get("t"),(int,float)):
+            elapsed=max(0,(now_ms()-p["t"])//1000)
+            r["pendingCheck"]=(str(r.get("pendingCheck",""))+" 已登记 "+str(int(elapsed))+" 秒").strip()
+        r["legs"]=[]
+        for slot in ("opening","closing","orders","closeOrders"):
+            orders=p.get(slot)
+            if not isinstance(orders,list):
+                continue
+            for o in orders:
+                if not isinstance(o,dict):
+                    continue
+                q=o.get("filled") if o.get("quantityConfirmed") else None
+                r["legs"].append(dict(slot=slot,venue=o.get("venue"),buy=o.get("isBuy"),
+                    requested=o.get("requestedQty"),filled=q,price=o.get("avgPx") if o.get("priceConfirmed") else None,
+                    identified=bool(o.get("oid") or o.get("clientOrderId")),terminal=bool(o.get("terminal"))))
+        rows.append(r)
+    if S.entryIntent:
+        add("待核对" if S.entryIntent.get("phase")=="recovery" else "开仓中",S.entryIntent)
+        evidence=S.entryIntent.get("auditObserved")
+        if evidence and any(o.get("venue")=="arcus" and not o.get("oid") and not o.get("terminal")
+                            for o in S.entryIntent.get("opening",[])):
+            add("交易所成交待归属",dict(sym=S.entryIntent["sym"],vid="arcus",**evidence))
+    for p in S.single_legs:
+        add("单腿",p)
+    for p in S.positions:
+        add("持仓待核" if p.get("entryAuditRequired") or p.get("reconcileRequired") else "持仓",p)
+        if isinstance(p.get("closing"),dict) and p.get("closing"):
+            add("平仓中",dict(p["closing"],sym=p["sym"]))
+        elif p.get("closeJournal"):
+            add("平仓中",dict(p["closeJournal"],sym=p["sym"]))
+    expected={}
+    for p in S.positions:
+        a,b=_guard_signed(p)
+        for v,q in ((p["a"],a),(p["b"],b)):
+            k=(p["sym"],v)
+            expected[k]=expected.get(k,0)+q
+    try:
+        actual={(s,v):q for s,v,q in any_open_positions() if q}
+        for key in sorted(set(expected)|set(actual)):
+            s,v=key
+            if key not in actual or abs(actual[key]-expected.get(key,0))>1e-9:
+                add("仓位差异",dict(sym=s,vid=v,qty=actual.get(key)))
+    except Exception:
+        add("仓位未知",{})
+    for w in globals().get("ACTIVE_WALLETS",()):
+        if not wallet_snapshot_fresh(w):
+            add("账户数据过期",dict(vid=w))
+    for e in reversed(list(getattr(S,"olog",[]))[-150:]):
+        if e.get("kind") in ("err","order","fill"):
+            add({"err":"异常日志","order":"委托日志","fill":"成交日志"}[e["kind"]],dict(t=e.get("t"),pendingCheck=" ".join(str(e.get("msg","")).split())[:200]))
+    for k,label in (("recoveries","恢复记录"),("trades","历史成交")):
+        for p in reversed(getattr(S,k,[]) or []):
+            if isinstance(p,dict) and (k!="trades" or p.get("live",True)):
+                add(label,p)
+    return dict(rows=rows,ts=now_ms(),alert=bool(getattr(S,"alert",None)))
+
+def _audit_payload(data):
+    try:
+        it=S.entryIntent
+        if it:
+            data["pendingRecovery"]=dict(id=it["id"],sym=it["sym"],pk=it["pk"],t=it["t"],auditPending=True,
+                reason="交易回执或仓位尚待核实",phase=it.get("phase"),flatVerified=False,pendingPnl=True)
+        data["executionAudit"]=_audit_view()
+        if it and it.get("phase")=="recovery":
+            try:data["pendingExposure"]=_guard_pending_watch()
+            except Exception:data["pendingExposure"]="仓位检查失败，请立即核查"
+    except Exception:
+        data["executionAudit"]=dict(error=True)
+    return data
+
+def _guard_audit_match(order,rows,mid):
+    # Only a single exact, fully filled exchange order may restore a missing receipt.
+    oid=order.get("oid")
+    if not oid or order.get("venue")!="arcus" or type(order.get("isBuy")) is not bool:
+        return
+    group=[x for x in rows if str(x.get("orderId"))==str(oid)]
+    if len(group)!=1:
+        return
+    x=group[0]
+    q=Decimal(str(x["size"]))
+    px=Decimal(str(x["price"]))
+    if (int(x["marketId"])!=int(mid) or x["side"]!=("BUY" if order["isBuy"] else "SELL")
+        or not q.is_finite() or q<=0 or q!=Decimal(str(order["requestedQty"]))
+        or not px.is_finite() or px<=0 or Decimal(str(x["remainingSize"]))!=0
+        or order.get("quantityConfirmed") or order.get("terminal")
+        or order.get("filled") not in (0,None) or order.get("priceConfirmed")):
+        return
+    return dict(oid=oid,terminal=True,quantityConfirmed=True,filled=float(q),avgPx=float(px),priceConfirmed=True)
+
+async def _guard_audit_refresh(it):
+    if not it or it.get("phase")!="recovery" or it.get("baseId") or it.get("closing"):
+        return
+    orders=it.get("opening") or []
+    candidates=[o for o in orders if o.get("venue")=="arcus" and not o.get("terminal")]
+    if len(candidates)!=1:
+        return
+    o=candidates[0]
+    try:
+        async with V.session().get(ARCUS_REST+"/v1/fills",params=dict(address=ARCUS_ADDR,accountIndex=ARCUS_AI,limit=100),allow_redirects=False,timeout=4) as res:
+            if res.status!=200:
+                return
+            rows=(await res.json())["fills"]
+        if S.entryIntent is not it or it.get("closing") or it.get("phase")!="recovery" or not any(x is o for x in it["opening"]):
+            return
+        mid=V.arc_spec[it["sym"]]["id"]
+        if not o.get("oid"):
+            possible=[]
+            if type(o.get("isBuy")) is not bool:
+                return
+            for x in rows:
+                try:
+                    if not isinstance(x,dict) or not x.get("orderId") or int(x["marketId"])!=int(mid):
+                        continue
+                    if x.get("side")!=("BUY" if o["isBuy"] else "SELL"):
+                        continue
+                    t=int(x["createdAt"])
+                    while t>10**13:
+                        t//=1000
+                    if t<10**11:t*=1000
+                    if not it["t"]-1000<=t<=now_ms()+1000:
+                        continue
+                    q=Decimal(str(x["size"]))
+                    px=Decimal(str(x["price"]))
+                    cap=Decimal(str(o["requestedQty"]))
+                    if not (q.is_finite() and px.is_finite() and cap.is_finite()
+                            and 0<q<=cap and px>0 and (q*px).is_finite()
+                            and 0<float(q)<float("inf") and 0<float(px)<float("inf")
+                            and 0<float(q*px)<float("inf")):
+                        continue
+                    possible.append((t,str(x["orderId"]),q,px))
+                except (KeyError,TypeError,ValueError,ArithmeticError):
+                    continue
+            if possible:
+                possible.sort(reverse=True)
+                shown=possible[:10]
+                detail="同方向成交线索 "+str(len(possible))+" 条，未确认归属，不计入账本"
+                if len(possible)>10:detail+="，仅列最近 10 条"
+                detail+="。各笔金额 U "+", ".join(format(q*px,".6f") for _,_,q,px in shown)
+                it["auditObserved"]=dict(t=shown[0][0],pendingCheck=detail,
+                    opening=[dict(venue="arcus",isBuy=o["isBuy"],requestedQty=o["requestedQty"],
+                         filled=float(q),avgPx=float(px),quantityConfirmed=True,priceConfirmed=True,terminal=False)
+                         for _,_,q,px in shown])
+            return
+        fix=_guard_audit_match(o,rows,mid)
+        if fix:
+            old=dict(o)
+            o.update(fix)
+            try:
+                if await S.save_wal_async() is False:
+                    raise RuntimeError()
+            except Exception:
+                o.clear()
+                o.update(old)
+                raise
+            S.save()
+    except Exception:
+        _guard_notice(it["sym"],"arcus","成交回执核对失败")
+
+async def _audit_keep_oid(sym,is_buy,qty,reduce_only,oid):
+    if not oid or reduce_only:
+        return
+    it=S.entryIntent
+    if not it or it.get("sym")!=sym or it.get("closing"):
+        return
+    rows=[o for o in it.get("opening",[]) if o.get("venue")=="arcus" and o.get("isBuy") is is_buy
+          and o.get("requestedQty")==qty and not o.get("terminal")]
+    if len(rows)==1 and not rows[0].get("oid"):
+        rows[0]["oid"]=str(oid)
+        try:
+            if await S.save_wal_async() is False:
+                raise RuntimeError()
+        except Exception:
+            S.mode="stopped"
+            S.alert="Arcus 订单号持久化失败，请核对"
+            S.note("err",f"{sym} Arcus 订单号写入失败，需核对")
 
 
 async def h_state(req):
@@ -6970,9 +9136,10 @@ async def h_state(req):
         0 if (r["sym"] in held_syms) else (1 if r.get("enabled") else 2),
         -(r["netDev"] if r.get("netDev") is not None else -9999),
     ))
-    open_pos = [dict(sym=s, vid=v, qty=round(q, 5)) for s, v, q in any_open_positions()]
+    open_pos = [dict(sym=s, vid=v, qty=q) for s, v, q in any_open_positions()]
     payload = dict(
-        engine="equity-multi-v8.9.5-disjoint-sym-pairs",
+        engine="equity-multi-v8.9.8-parallel-retry",
+        snapshotMs=now_ms(),latencyStages=_fast.report(),
         mode=S.mode,
         cfg=dict(S.cfg),
         pos=dict(S.pos) if isinstance(S.pos, dict) else S.pos,
@@ -6983,12 +9150,12 @@ async def h_state(req):
         quoting=dict(S.quoting) if isinstance(S.quoting, dict) else S.quoting,
         openPositions=open_pos,
         entryReconciliationPending=bool(S.entryIntent),
-        recoveries=list(S.recoveries[-80:]),
+        recoveries=list(S.recoveries),
         trades=dashboard_trade_rows(list(S.trades)),
         olog=list(S.olog[-150:]),
         live=dict(LIVE),
         perf=perf_view(),
-        alert=S.alert,
+        alert=("启动文件待人工核实，停止交易" if getattr(S,"_quarantine",False) else S.alert),
         venuesReady=V.ready,
         venuesErr=V.err,
         series=series,
@@ -6999,6 +9166,8 @@ async def h_state(req):
         loss=loss_view(),
         venue=dict(lev=active_leverage(), symbol=f"实盘 v8.9 极速异步 ({len(enabled_set())}/{len(SYM_ORDER)} 币 · 六所活跃 · HL禁用 · 最多{max_concurrent()}仓)"),
     )
+    dashboard_receipts(payload)
+    _audit_payload(payload)
     raw = await asyncio.to_thread(_serialize_state_payload, payload)
     return web.Response(text=raw, content_type="application/json")
 
@@ -7031,12 +9200,61 @@ async def h_cfg(req):
     return web.json_response(dict(ok=True, notional=plan_notional(), lev=active_leverage(), enabled=len(enabled_set()), dualTrack=float(S.cfg.get("dualTrack", 0.0)) >= 0.5))
 
 
+async def open_order_issues(only=None,cancel_resting=False):
+    async def query(name):
+        if name=="Arcus":
+            async with V.session().get(ARCUS_REST+"/v1/openOrders",params=dict(address=ARCUS_ADDR,accountIndex=ARCUS_AI),allow_redirects=False) as r:
+                if r.status!=200:raise RuntimeError()
+                d=await r.json()
+                if cancel_resting and isinstance(d.get("orders"),list):
+                    for row in d["orders"]:
+                        mid=int(row["marketId"])
+                        sym=ARCUS_ID_TO_BASE.get(mid)
+                        oid=str(row.get("orderId") or "")
+                        if sym and oid and int(V.arc_spec[sym]["id"])==mid:
+                            await V.cancel_arcus_order(sym,mid,oid)
+                return d["orders"]==[] and int(d["total"])==0
+        if name=="Aster":
+            c,d=await V._aster_req("GET","/fapi/v3/openOrders",{})
+            if cancel_resting and c==200 and isinstance(d,list):
+                for row in d:
+                    symbol=row.get("symbol")
+                    oid=str(row.get("orderId") or "")
+                    if symbol in ASTER_SYM_TO_BASE and oid:
+                        await V._aster_req("DELETE","/fapi/v3/order",dict(symbol=symbol,orderId=oid))
+            return c==200 and d==[]
+        if name=="LT":
+            tok,err=V.lt.create_auth_token_with_expiry(api_key_index=LT_KEY_IDX)
+            if err or not tok:raise RuntimeError()
+            r=await V.lt.order_api.account_active_orders(authorization=tok,account_index=LT_ACCT,_request_timeout=6)
+            return r.code==200 and len(r.orders)==0
+        if name=="BP":
+            c,d=await V._bp_req("GET","/api/v1/orders","orderQueryAll")
+            return c==200 and d==[]
+        if name=="Ondo":
+            for path in ("orders?activeOnly=true","twap/orders/running"):
+                c,d=await V._ondo_req("GET","/v1/perps/"+path)
+                if c!=200 or not d.get("success") or d.get("result")!=[]:return False
+            return True
+        if name=="EdgeX":
+            from edgex_sdk.order.types import GetActiveOrderParams
+            r=await V.edgex.order.get_active_orders(GetActiveOrderParams(size="20"))
+            d=r["data"]
+            return r["code"]=="SUCCESS" and (d==[] or (isinstance(d,dict) and d.get("dataList",d.get("orderList"))==[]))
+        raise ValueError()
+    names=only or ("Arcus","Aster","LT","BP","Ondo","EdgeX")
+    results=await asyncio.gather(*(asyncio.wait_for(query(k),8) for k in names),return_exceptions=True)
+    return [n+(" 查询异常" if isinstance(r,BaseException) else " 挂单未清或响应无效") for n,r in zip(names,results) if r is not True]
+
 async def h_mode(req):
     auth(req)
     m = (await req.json()).get("mode")
     if m not in ("live", "stopped"):
         return web.json_response(dict(ok=False, err="仅支持 live 或 stopped"), status=400)
+    if m=="live" and S.loss.get("triggered"):
+        return web.json_response(dict(ok=False,err="账户止损锁定，请核实空仓后重置基线"),status=409)
     if m == "live":
+        if getattr(S,"_quarantine",False):return web.json_response(dict(ok=False,err=S.alert),status=409)
         if not LIVE_ENABLED:
             return web.json_response(dict(ok=False, err="LIVE_ENABLED 未开启"))
         if S.busy:
@@ -7046,8 +9264,11 @@ async def h_mode(req):
         try:
             if not V.ready:
                 await V.init()
-            if V.ready and getattr(S, "entryIntent", None):
-                await resolve_entry_intent()
+            issues=await open_order_issues()
+            if issues or S.single_legs or S.entryIntent:
+                return web.json_response(dict(ok=False,err="；".join(issues) or "单腿或委托仍待确认"),status=409)
+
+
             if not V.ready or not await V.reconcile_startup():
                 return web.json_response(dict(ok=False, err=V.err or "账户尚待核对"), status=409)
             if any(p.get("closing") for p in S.positions):
@@ -7062,7 +9283,10 @@ async def h_mode(req):
             S.busy = False
     else:
         S.mode_epoch = getattr(S, "mode_epoch", 0) + 1
+    previous_mode = S.mode
     S.mode = m
+    if m == "live" and previous_mode != "live":
+        asyncio.create_task(V.warm_all_leverages())
     S.note("sys", f"切换模式 → {m}")
     S.save()
     return web.json_response(dict(ok=True))
@@ -7074,12 +9298,18 @@ async def h_kill(req):
     S.mode = "stopped"
     S.note("sys", "触发一键全平并停止")
     S.save()
+    if getattr(S,"_quarantine",False):return web.json_response(dict(ok=False,err=S.alert),status=409)
+    deadline=time.monotonic()+8
     while S.busy:
+        if time.monotonic()>=deadline:
+            S.alert="已停止新开仓，执行任务未结束，全平待核实"
+            S.save()
+            return web.json_response(dict(ok=False,err=S.alert,alert=S.alert),status=409)
         await asyncio.sleep(0.1)
     S.busy = True
     try:
         async def verified_accounts():
-            results = await V.read_all_accounts()
+            results = await asyncio.wait_for(V.read_all_accounts(),10)
             for wallet, result in zip(WALLETS, results, strict=True):
                 if wallet in ACTIVE_WALLETS and (isinstance(result, Exception)
                         or result[0] is None or not wallet_snapshot_fresh(wallet)):
@@ -7090,11 +9320,14 @@ async def h_kill(req):
         for p in list(S.positions):
             await close_pair_trade(p, "一键全平")
         await verified_accounts()
-        await auto_flatten_stray_orphans()
+        await asyncio.wait_for(auto_flatten_stray_orphans(),10)
+        # Check fresh accounts after remote order queries.
+        issues=await open_order_issues()
         await verified_accounts()
-        ok = not S.positions and not any_open_positions() and not S.entryIntent
+        if S.single_legs:issues.append("单腿退出待确认")
+        ok = not issues and not S.positions and not any_open_positions() and not S.entryIntent
         if not ok:
-            S.alert = "全平尚未确认：仍有仓位或待核实的订单"
+            S.alert = "全平尚未确认：仍有仓位或待核实的订单；"+"；".join(issues)
             S.note("err", S.alert)
             S.save()
     except Exception as err:
@@ -7104,7 +9337,7 @@ async def h_kill(req):
         S.save()
     finally:
         S.busy = False
-    return web.json_response(dict(ok=ok, alert=S.alert), status=200 if ok else 409)
+    return web.json_response(dict(ok=ok, alert=S.alert,err=S.alert if not ok else None), status=200 if ok else 409)
 
 
 async def h_loss_limit(req):
@@ -7121,16 +9354,34 @@ async def h_loss_limit(req):
 async def h_loss_reset(req):
     auth(req)
     d = await req.json()
+    if S.loss.get("flatten18")=="pending" or S.busy or S.entryIntent or S.single_legs or S.positions or any_open_positions():
+        return web.json_response(dict(ok=False,err="全平未完成或账户仍有风险，禁止重置基线"),status=409)
     if d.get("confirm") is not True:
         return web.json_response(dict(ok=False, err="需要确认重置基线"))
     last = S.loss.get("last")
-    if not last or now_ms() - last.get("t", 0) > EQUITY_MAX_AGE_MS:
+    if not S.loss.get("ready") or not last or now_ms() - last.get("t", 0) > EQUITY_MAX_AGE_MS:
         return web.json_response(dict(ok=False, err="三所权益未就绪，请稍后重试"))
+    if S.loss.get("flatten18")=="verified":
+        if last.get("t",0)<=S.loss.get("verifiedAt18",0):
+            return web.json_response(dict(ok=False,err="请等待全平后的权益更新"),status=409)
+        S.busy=True
+        try:
+            if await open_order_issues() or await _loss18_snapshot() or S.loss.get("flatten18")!="verified":
+                return web.json_response(dict(ok=False,err="重置前发现委托或仓位待核实"),status=409)
+        except Exception:
+            return web.json_response(dict(ok=False,err="账户核对失败，仍保持锁定"),status=409)
+        finally:
+            S.busy=False
+        last=S.loss.get("last")
+        if not S.loss.get("ready") or not last or now_ms()-last["t"]>EQUITY_MAX_AGE_MS:
+            return web.json_response(dict(ok=False,err="权益已过期，仍保持锁定"),status=409)
     S.loss["baseline"] = dict(last)
     S.loss["triggered"] = False
     S.loss["triggeredAt"] = None
     S.loss["triggeredLoss"] = None
     S.loss["netLoss"] = 0.0
+    if S.loss.get("detail18")==S.alert:S.alert=None
+    for key in ("flatten18","detail18","verifiedAt18","flatChecks18"):S.loss.pop(key,None)
     S.loss["resetAt"] = now_ms()
     if isinstance(S.alert, str) and "净亏损已达上限" in S.alert:
         S.alert = None
@@ -7176,9 +9427,9 @@ async def main():
         ws_bp(),
         ws_ondo(),
         keep_connections_warm(),
-        poll_balances(),
+        poll_balances(), _loss18_loop(),
         buckets_save_loop(),
-        single_leg_guard_loop(),
+        single_leg_guard_loop(), _guard_pending_loop(),
         engine(),
     )
 
