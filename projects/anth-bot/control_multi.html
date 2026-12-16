@@ -199,7 +199,7 @@ body{--bg:#090f18;--card:#101a28;--card2:#0c1522;--bd:#253447;--tx:#e4eef8;--mut
           <input id="q_openBp" type="number" step="0.5" min="1" placeholder="25">
         </div><div class="field">
           <label for="q_makerOpenBp" style="color:#d2a8ff">双轨挂单价差 (bp)</label>
-          <input id="q_makerOpenBp" type="number" step="0.5" min="2" placeholder="4.5" style="border-color:#5b3b96">
+          <input id="q_makerOpenBp" type="number" step="0.5" min="4" placeholder="14" style="border-color:#5b3b96">
         </div><div class="field">
           <label for="q_makerMinNetBp" style="color:#d2a8ff">挂单最低净利 (bp)</label>
           <input id="q_makerMinNetBp" type="number" step="0.5" min="1" placeholder="3.5" style="border-color:#5b3b96">
@@ -287,7 +287,7 @@ setInterval(()=>{if(Date.now()-lastAudit>20000)showAudit(null)},5000);
       </span>
     </h2>
 <div class="s" style="margin-bottom:10px">每腿分别显示成交均价和成交额，单位 U。平仓额为数量 × 平仓均价，净盈亏单列。点击末列可查原因。</div>
-<div class="tw"><table><thead><tr><th>标的 / 结算时间</th><th>方向 / 平台</th><th>开仓价 → 平仓价</th><th>开仓额 U</th><th>平仓结算额 U</th><th>手续费 / 资金费</th><th>净盈亏 U</th><th>净收益 bp</th><th>核账说明 · 展开</th></tr></thead>        <tbody id="tb"><tr><td colspan="10" class="s">暂无实盘成交</td></tr></tbody>
+<div class="tw"><table><thead><tr><th>标的 / 结算时间</th><th>方向 / 平台</th><th>开仓价 → 平仓价</th><th>开仓额 U</th><th>平仓结算额 U</th><th>手续费 / 资金费</th><th>净盈亏 U</th><th>净收益 bp</th><th>核账说明 · 展开</th></tr></thead>        <tbody id="tb"><tr><td colspan="9" class="s">暂无实盘成交</td></tr></tbody>
       </table>
     </div>
 </section><div id="market13">  <div class="wallets" id="walletCards"></div>
@@ -319,7 +319,7 @@ setInterval(()=>{if(Date.now()-lastAudit>20000)showAudit(null)},5000);
 </details>  <div class="mid">
     <div class="card">
       <h2>
-        <span>多标的实时扫描（Arcus、Lighter、Aster）</span>
+        <span>多标的实时扫描（Arcus、Lighter、Aster、EdgeX、Backpack、Ondo）</span>
         <span class="row">
           <span class="s" id="scanMeta">—</span>
           <button id="symAll" class="btn-sm" type="button">全选</button>
@@ -965,7 +965,9 @@ try{showAudit(d.executionAudit)}catch(e){console.error("audit render failed")};
         ? `已激活追踪！回落至 <b>+${tpU.toFixed(3)}U (+${tpBp.toFixed(1)}bp)</b> 落袋`
         : (x.stage === "90分降档锁利"
           ? `满90分降档：赚到 <b>+${tpU.toFixed(3)}U (+${tpBp.toFixed(1)}bp)</b> 立刻平仓`
-          : `赚到 <b>+${tpU.toFixed(3)}U (+${tpBp.toFixed(1)}bp)</b> 激活止盈 · 还差 <b>+${remU.toFixed(3)}U</b>`);
+          : (remU == null
+            ? `赚到 <b>+${tpU.toFixed(3)}U (+${tpBp.toFixed(1)}bp)</b> 激活止盈 · 等待实时报价`
+            : `赚到 <b>+${tpU.toFixed(3)}U (+${tpBp.toFixed(1)}bp)</b> 激活止盈 · 还差 <b>+${remU.toFixed(3)}U</b>`));
       return `<tr class="row-pos">
         <td style="text-align:left">
           <div><b style="font-size:14px">${x.sym}</b> <span class="s">· ${x.qty}股 (~${notl.toFixed(0)}U/腿)</span></div>
@@ -1085,11 +1087,15 @@ try{showAudit(d.executionAudit)}catch(e){console.error("audit render failed")};
   ledger13(rows);
 
   const ol = [...(d.olog||[])].reverse().slice(0, 80);
-  $("ol").innerHTML = ol.map(e=>`<tr><td>${bj(e.t)}</td><td class="${e.kind==="err"?"neg":e.kind==="fill"?"pos":""}">${e.kind||""}</td><td style="text-align:left;white-space:normal">${e.msg||""}</td></tr>`).join("");
+  $("ol").innerHTML = ol.map(e=>`<tr><td>${bj(e.t)}</td><td class="${e.kind==="err"?"neg":e.kind==="fill"?"pos":""}">${esc13(e.kind||"")}</td><td style="text-align:left;white-space:normal">${esc13(e.msg||"")}</td></tr>`).join("");
 }
 
-let requestNo=0, renderedNo=0, newestSnapshot=0;
+let requestNo=0, renderedNo=0, newestSnapshot=0, loopTimer=null, loopBusy=false, loopPending=false;
 async function loop(){
+  if(loopTimer){ clearTimeout(loopTimer); loopTimer=null; }
+  if(loopBusy){ loopPending=true; return; }
+  loopBusy=true;
+  loopPending=false;
   const n=++requestNo;
   try{
     const d=await api("/api/state");
@@ -1101,9 +1107,14 @@ async function loop(){
     if(n<renderedNo)return;
     renderedNo=n;
     $("statusPill").className="pill err"; $("statusTxt").textContent="连接异常"; $("alertBar").style.display="block"; $("alertBar").textContent=e.message;
+  }finally{
+    loopBusy=false;
+    const delay = loopPending ? 50 : 1500;
+    loopPending=false;
+    loopTimer=setTimeout(loop, delay);
   }
 }
-setInterval(loop, 1500); loop();
+loop();
 window.addEventListener("resize", ()=>{ if(lastState) drawChart(lastState.series, lastState.cfg?.openBp||12, lastState.cfg?.medMin||120); });
 
 $("mLive").onclick = async () => {
