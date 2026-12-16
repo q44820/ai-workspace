@@ -136,8 +136,49 @@ body{--bg:#090f18;--card:#101a28;--card2:#0c1522;--bd:#253447;--tx:#e4eef8;--mut
 #ledger13 details{margin:0;padding:0;border:0;white-space:normal;font-size:12px}
 #ledger13 summary{font-size:12px;color:var(--b);cursor:pointer}#ledger13 .need13{color:var(--y)}
 #ledger13 .tag{font-size:11px}.pos{color:var(--g)}.neg{color:var(--r)}.yel{color:var(--y)}
-#execBadge{font-size:13px}.audit13{margin:12px 0;padding:10px 15px;border:1px solid var(--bd);border-radius:10px;background:#101a28}
-#execList{font:12px/1.8 ui-monospace,monospace}
+#execBadge{list-style:none;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;cursor:pointer;font-size:13px;user-select:none}
+#execBadge::-webkit-details-marker{display:none}
+.audit13{margin:12px 0;padding:12px 16px;border:1px solid var(--bd);border-radius:12px;background:#101a28;transition:border-color .15s}
+.audit13[open]{border-color:#35587d}
+.audit13 .aud-chev{display:inline-block;width:14px;color:var(--mut);transition:transform .18s;font-size:12px}
+.audit13[open] .aud-chev{transform:rotate(90deg);color:var(--b)}
+.aud-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.aud-right{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--mut);margin-left:auto}
+.aud-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid transparent}
+.aud-pill.ok{background:#0f2a1f;border-color:#266f53;color:var(--g)}
+.aud-pill.warn{background:#2d2208;border-color:#8a6318;color:var(--y)}
+.aud-pill.err{background:#3d1214;border-color:#b8383f;color:var(--r)}
+.aud-pill.mut{background:#152030;border-color:var(--bd);color:#b7c9dc}
+#execList{margin-top:12px;padding-top:12px;border-top:1px solid #1d2b3e;font-size:12.5px}
+.aud-kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:12px}
+@media(max-width:720px){.aud-kpis{grid-template-columns:1fr}}
+.aud-kpi{background:#0c1522;border:1px solid #1e2d42;border-radius:9px;padding:10px 12px}
+.aud-kpi .k{font-size:11.5px;color:var(--mut)}
+.aud-kpi .v{font-size:16px;font-weight:700;margin:3px 0 2px}
+.aud-kpi .d{font-size:11.5px;color:var(--mut);line-height:1.45}
+.aud-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.aud-tabs{display:flex;gap:6px;flex-wrap:wrap}
+.aud-tab{padding:4px 11px;border-radius:7px;font-size:12px;font-weight:600;background:#142032;border:1px solid var(--bd);color:var(--mut);cursor:pointer}
+.aud-tab.active{background:#1f6feb;border-color:#388bfd;color:#fff}
+.aud-link{font-size:12px;color:var(--b);text-decoration:none}
+.aud-link:hover{text-decoration:underline}
+.aud-cards{display:flex;flex-direction:column;gap:8px;max-height:420px;overflow-y:auto;padding-right:2px}
+.aud-card{background:#0c1522;border:1px solid #1e2d42;border-left:3px solid #35587d;border-radius:9px;padding:10px 12px}
+.aud-card.risk{border-left-color:var(--r);background:#1a1219}
+.aud-card.pending{border-left-color:var(--y)}
+.aud-card.ok{border-left-color:var(--g)}
+.aud-card.log{border-left-color:#3b4d66;padding:8px 12px}
+.aud-ch{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.aud-ch-l{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.aud-ch-r{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--mut)}
+.aud-note{margin-top:7px;padding:7px 10px;border-radius:7px;background:#142033;color:#cddcf0;font-size:12px;line-height:1.55}
+.aud-card.risk .aud-note{background:#2d161b;color:#ffc4c8}
+.aud-card.pending .aud-note{background:#251e10;color:#ffe0a3}
+.aud-legs{width:100%;margin-top:8px;border-collapse:collapse;font-size:12px}
+.aud-legs th,.aud-legs td{padding:5px 7px;border-bottom:1px solid #1a2739;text-align:right;white-space:nowrap}
+.aud-legs th:nth-child(-n+3),.aud-legs td:nth-child(-n+3){text-align:left}
+.aud-legs th{color:var(--mut);font-weight:600;background:#101b2b}
+.aud-empty{padding:24px 12px;text-align:center;color:var(--mut);font-size:12.5px}
 #aux13{display:flex;gap:16px;flex-wrap:wrap;align-items:center;padding:12px 4px;font-size:13px}
 #aux13 a{color:var(--b);text-decoration:none}#aux13 #syncTime{margin-left:auto}
 @media(max-width:1100px){.stats13{grid-template-columns:repeat(3,1fr)}.stats13>div{padding:12px}.duo13{grid-template-columns:minmax(0,1fr) 330px}}
@@ -258,22 +299,161 @@ body{--bg:#090f18;--card:#101a28;--card2:#0c1522;--bd:#253447;--tx:#e4eef8;--mut
     </div>
 <div class="s">1 bp = 0.01% · 实时盈亏为按当前行情估算的净值，实际结算以成交记录为准。</div>
   </div>
-<details class="audit13"><summary id="execBadge" role="status" style="cursor:pointer">正在核对委托与仓位</summary><pre id="execList" style="white-space:pre-wrap;max-height:35vh;overflow:auto"></pre></details><script>let lastAudit=0;
+<details class="audit13" id="auditPanel"><summary id="execBadge" role="status"><span class="aud-left"><span class="aud-chev">▸</span><span class="aud-pill mut">交易核对加载中…</span></span><span class="aud-right">点击查看详情</span></summary><div id="execList"></div></details><script>let lastAudit=0, auditTab="auto", auditData=null, auditKey="";
+function _audEsc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+function _audVenue(v){return {lt:"Lighter",arcus:"Arcus",aster:"Aster",edgex:"EdgeX",ondo:"Ondo",bp:"Backpack",hl:"HL",xyz:"HL-xyz",io:"HL-io"}[v]||String(v||"未知");}
+function _audPair(r){
+  if(r.pk) return String(r.pk).split("_").filter(Boolean).map(_audVenue).join(" × ");
+  if(r.vid) return _audVenue(r.vid);
+  return "";
+}
+function _audTime(t){return t?new Date(t).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false}):"—";}
+function _audIsLog(r){return r.kind==="异常日志"||r.kind==="委托日志"||r.kind==="成交日志";}
+function _audIsLiveRisk(r){
+  if(!["持仓","历史成交","恢复记录","异常日志","委托日志","成交日志"].includes(r.kind)) return true;
+  if(r.kind==="持仓" && (r.entryAuditRequired||r.reconcileRequired||r.emergencyHedge)) return true;
+  if(r.kind==="恢复记录" && r.phase!=="closed") return true;
+  return false;
+}
+function _audIsBillPending(r){
+  if(_audIsLiveRisk(r)||_audIsLog(r)) return false;
+  return Boolean(r.accountingStatus==="pending"||r.entryAuditRequired||r.reconcileRequired||r.emergencyHedge);
+}
+function _audExplain(r, isRisk, isPending){
+  const parts=[];
+  if(r.pendingCheck) parts.push(r.pendingCheck);
+  if(r.emergencyHedge) parts.push("曾触发应急对冲保护");
+  if(isRisk){
+    if(r.kind==="单腿") parts.push("当前存在未对冲单腿，独立单腿守护线程正在监控止盈/止损。");
+    else if(r.kind==="仓位差异") parts.push("交易所实际持仓与本地登记不一致，系统已暂停新开仓等待核对。");
+    else if(r.kind==="待核对"||r.kind==="开仓中"||r.kind==="平仓中") parts.push("该笔委托尚未拿到完整终态回执，系统正在自动复查交易所仓位。");
+    else if(r.kind==="账户数据过期"||r.kind==="仓位未知") parts.push("交易所账户快照暂未刷新，等待下一次同步恢复。");
+  }else if(isPending){
+    const missId=(r.legs||[]).some(o=>!o.identified);
+    const missTerm=(r.legs||[]).some(o=>!o.terminal);
+    const why=[];
+    if(missId) why.push("部分腿缺少交易所订单号");
+    if(missTerm) why.push("部分委托终态未完全回传");
+    if(!why.length) why.push("手续费或资金费账单尚未完全拉全");
+    parts.push("该笔属于已平仓历史单（当前无持仓、不影响实盘交易）；仅因"+why.join("、")+"，暂未计入“已核净盈亏”，可在下方「实盘结算账单」展开查看。");
+  }
+  return parts.join(" · ");
+}
+function _audCardHtml(r){
+  const isRisk=_audIsLiveRisk(r), isPending=_audIsBillPending(r), isLog=_audIsLog(r);
+  const cardCls=isRisk?"risk":isPending?"pending":isLog?"log":"ok";
+  let tagCls="tag-m", tagTxt=r.kind||"记录";
+  if(isRisk){ tagCls="tag-r"; tagTxt="实时 · "+r.kind; }
+  else if(isPending){ tagCls="tag-y"; tagTxt=r.kind==="历史成交"?"历史账单待补":r.kind+" · 待核账"; }
+  else if(r.kind==="持仓"){ tagCls="tag-b"; tagTxt="实时持仓"; }
+  else if(r.kind==="历史成交"){ tagCls="tag-g"; tagTxt="已核成交"; }
+  else if(r.kind==="恢复记录"){ tagCls="tag-m"; tagTxt="历史单腿已平"; }
+  else if(r.kind==="异常日志"){ tagCls="tag-r"; }
+  else if(r.kind==="成交日志"){ tagCls="tag-g"; }
+  const pair=_audPair(r);
+  const qtyTxt=(!isLog && r.qty!=null && isFinite(Number(r.qty)))?`数量 ${Number(r.qty)}`:(!isLog && r.kind!=="账户数据过期"?"":"");
+  let pnlHtml="";
+  if(r.u!=null && isFinite(Number(r.u))){
+    const u=Number(r.u), c=u>0?"pos":u<0?"neg":"";
+    pnlHtml=`<b class="${c}">${u>0?"+":""}${u.toFixed(4)} U</b>`;
+  }
+  if(isLog){
+    return `<div class="aud-card log"><div class="aud-ch"><div class="aud-ch-l"><span class="tag ${tagCls}">${_audEsc(tagTxt)}</span><span>${_audEsc(r.pendingCheck||"")}</span></div><div class="aud-ch-r">${_audTime(r.t)}</div></div></div>`;
+  }
+  const note=_audExplain(r, isRisk, isPending);
+  const legs=Array.isArray(r.legs)?r.legs:[];
+  let legsHtml="";
+  if(legs.length){
+    const slotMap={opening:"开仓",closing:"减仓",orders:"平仓",closeOrders:"平仓"};
+    legsHtml=`<div class="tw"><table class="aud-legs"><thead><tr><th>动作</th><th>交易所</th><th>方向</th><th>成交 / 委托</th><th>成交均价</th><th>回执状态</th></tr></thead><tbody>`+
+      legs.map(o=>{
+        const act=slotMap[o.slot]||"委托";
+        const side=o.buy===true?'<b class="pos">买</b>':o.buy===false?'<b class="neg">卖</b>':'<span class="yel">待核</span>';
+        const filled=o.filled==null?'<span class="yel">待核</span>':_audEsc(o.filled);
+        const req=o.requested==null?"?":_audEsc(o.requested);
+        const px=o.price==null?'<span class="s">—</span>':"$"+_audEsc(Number(o.price).toFixed(4).replace(/\.?0+$/,""));
+        const stParts=[];
+        stParts.push(o.terminal?'<span class="pos">✓ 已终结</span>':'<span class="yel">⏳ 终态待核</span>');
+        if(!o.identified) stParts.push('<span class="s">缺订单号</span>');
+        return `<tr><td>${act}</td><td><b>${_audEsc(_audVenue(o.venue))}</b></td><td>${side}</td><td>${filled} / ${req}</td><td>${px}</td><td>${stParts.join(" · ")}</td></tr>`;
+      }).join("")+`</tbody></table></div>`;
+  }
+  return `<div class="aud-card ${cardCls}">
+    <div class="aud-ch">
+      <div class="aud-ch-l">
+        <span class="tag ${tagCls}">${_audEsc(tagTxt)}</span>
+        ${r.sym?`<b style="font-size:13.5px">${_audEsc(r.sym)}</b>`:""}
+        ${pair?`<span class="s">${_audEsc(pair)}</span>`:""}
+        ${qtyTxt?`<span class="s">· ${_audEsc(qtyTxt)}</span>`:""}
+      </div>
+      <div class="aud-ch-r">${pnlHtml}<span>${_audTime(r.t)}</span></div>
+    </div>
+    ${note?`<div class="aud-note">${_audEsc(note)}</div>`:""}
+    ${legsHtml}
+  </div>`;
+}
+function renderAuditPanel(force){
+  const list=document.getElementById("execList");
+  if(!auditData||!Array.isArray(auditData.rows)) return;
+  const rows=auditData.rows;
+  const liveIssues=rows.filter(_audIsLiveRisk);
+  const billPending=rows.filter(_audIsBillPending);
+  const logs=rows.filter(_audIsLog);
+  const trades=rows.filter(r=>!_audIsLog(r)&&!_audIsLiveRisk(r)&&!_audIsBillPending(r));
+  const attn=[...liveIssues,...billPending];
+  let tab=auditTab;
+  if(tab==="auto") tab=attn.length?"attn":"trades";
+  const key=tab+"|"+JSON.stringify(rows.slice(0,80));
+  if(!force && key===auditKey) return;
+  auditKey=key;
+  const curList=tab==="attn"?attn:(tab==="trades"?[...liveIssues,...billPending,...trades].slice(0,40):logs.slice(0,50));
+  const riskV=liveIssues.length||auditData.alert?`<span class="neg">${liveIssues.length} 项异常</span>`:`<span class="pos">0 项 · 安全</span>`;
+  const billV=billPending.length?`<span class="yel">${billPending.length} 笔待补全</span>`:`<span class="pos">全部已核</span>`;
+  list.innerHTML=`
+    <div class="aud-kpis">
+      <div class="aud-kpi"><div class="k">实时仓位 / 单腿风险</div><div class="v">${riskV}</div><div class="d">${liveIssues.length||auditData.alert?"请优先查看下方红色卡片":"六所当前无单腿、无卡单、无仓位冲突"}</div></div>
+      <div class="aud-kpi"><div class="k">历史账单待补全</div><div class="v">${billV}</div><div class="d">${billPending.length?"均为已平仓旧单，仅回执/手续费待补，不影响实盘":"历史已平仓记录均已完成核账"}</div></div>
+      <div class="aud-kpi"><div class="k">已收录执行与流水</div><div class="v">${trades.length} 笔 · ${logs.length} 条日志</div><div class="d">默认只展示近期记录，时间均为北京时间</div></div>
+    </div>
+    <div class="aud-bar">
+      <div class="aud-tabs">
+        <button type="button" class="aud-tab ${tab==="attn"?"active":""}" data-atab="attn">需关注 / 账单待补 (${attn.length})</button>
+        <button type="button" class="aud-tab ${tab==="trades"?"active":""}" data-atab="trades">持仓与成交明细 (${liveIssues.length+billPending.length+trades.length})</button>
+        <button type="button" class="aud-tab ${tab==="logs"?"active":""}" data-atab="logs">近期执行日志 (${logs.length})</button>
+      </div>
+      <a class="aud-link" href="#ledger13">跳转到下方「实盘结算账单」↓</a>
+    </div>
+    <div class="aud-cards">${curList.length?curList.map(_audCardHtml).join(""):'<div class="aud-empty">该分类下暂无记录，一切正常 ✓</div>'}</div>`;
+  list.querySelectorAll(".aud-tab").forEach(btn=>{
+    btn.onclick=()=>{auditTab=btn.dataset.atab; renderAuditPanel(true);};
+  });
+}
 function showAudit(a){
- const bar=document.getElementById('execBadge'), list=document.getElementById('execList');
- if(!a||a.error||!Array.isArray(a.rows)){bar.textContent='交易核对数据不可用，以下可能为旧记录';bar.style.color='#ffbd55';return}
- const stamp=t=>t?new Date(t).toLocaleString('zh-CN',{timeZone:'Asia/Hong_Kong',hour12:false}):'';
- const flag=r=>!['持仓','历史成交','恢复记录','异常日志','委托日志','成交日志'].includes(r.kind)||r.entryAuditRequired||r.reconcileRequired||r.emergencyHedge||r.accountingStatus==='pending'||(r.kind==='恢复记录'&&r.phase!=='closed');
- const urgent=a.rows.filter(flag).sort((x,y)=>Number(x.kind==='历史成交')-Number(y.kind==='历史成交'));
- const label=r=>[r.kind,r.sym,r.pk||r.vid,r.qty??(r.kind.endsWith('日志')?'':'数量待核'),r.phase,r.pendingCheck,r.emergencyHedge?'应急对冲':'',r.u!=null?'盈亏 '+r.u:'',stamp(r.t)].filter(v=>v!==undefined&&v!=='').join(' · ');
- const badge=urgent.length||a.alert;
- bar.textContent=(badge?'⚠ '+(a.alert?'系统告警 ':'')+urgent.length+' 条待关注  '+(urgent.length?(urgent[0].kind==="历史成交"?urgent[0].sym+" 历史结算待核 · 查看账单说明":label(urgent[0])):''):'交易核对 · '+a.rows.length+' 条')+'  香港时间 '+stamp(a.ts);
- bar.style.color=badge?'#ffc56b':'#91e1ce';
- // Keep detailed audit expansion under user control.
- list.dataset.active=badge?'1':'';
- const text=[...urgent,...a.rows.filter(r=>!flag(r))].map(r=>[label(r),...r.legs.map(o=>'  '+({opening:'开仓',closing:'减仓',orders:'平仓',closeOrders:'平仓'}[o.slot]||'委托')+' '+o.venue+' '+(o.buy===true?'买':o.buy===false?'卖':'方向待核')+' 委托 '+(o.requested??'?')+' / 成交 '+(o.filled??'待核')+' / 均价 '+(o.price??'待核')+' / '+(o.terminal?'已终结':'终态待核')+(o.identified?'':' / 缺订单标识'))].join('\n')).join('\n');
- if(list.textContent!==text)list.textContent=text;
- lastAudit=Date.now();
+  const bar=document.getElementById("execBadge"), list=document.getElementById("execList");
+  if(!a||a.error||!Array.isArray(a.rows)){
+    bar.innerHTML=`<span class="aud-left"><span class="aud-chev">▸</span><span class="aud-pill warn">⚠ 交易核对数据暂不可用</span><span class="s">以下可能为旧缓存，等待刷新</span></span><span class="aud-right">点击展开</span>`;
+    return;
+  }
+  auditData=a;
+  const rows=a.rows;
+  const liveIssues=rows.filter(_audIsLiveRisk);
+  const billPending=rows.filter(_audIsBillPending);
+  const tStr=_audTime(a.ts);
+  let leftHtml='<span class="aud-chev">▸</span>';
+  if(liveIssues.length||a.alert){
+    const first=liveIssues[0];
+    const hint=first?`${_audEsc(first.sym||"")} ${_audEsc(first.kind)}`:(a.alert?"系统风控告警":"");
+    leftHtml+=`<span class="aud-pill err">⚠ 实时异常 · ${liveIssues.length} 项</span><span style="color:#ffb4ad;font-weight:600">${hint}</span>`;
+  }else if(billPending.length){
+    const syms=[...new Set(billPending.map(r=>r.sym).filter(Boolean))].slice(0,3).join("/");
+    leftHtml+=`<span class="aud-pill ok">✓ 实时仓位安全</span><span class="aud-pill warn">历史账单待补 ${billPending.length} 笔${syms?"（"+_audEsc(syms)+"）":""}</span><span class="s">已平仓旧单，不影响当前交易</span>`;
+  }else{
+    leftHtml+=`<span class="aud-pill ok">✓ 实时仓位与账单全部正常</span><span class="s">共核验 ${rows.length} 条记录</span>`;
+  }
+  bar.innerHTML=`<span class="aud-left">${leftHtml}</span><span class="aud-right">北京时间 ${tStr} · 点击展开明细</span>`;
+  list.dataset.active=(liveIssues.length||a.alert)?"1":"";
+  renderAuditPanel(false);
+  lastAudit=Date.now();
 }
 setInterval(()=>{if(Date.now()-lastAudit>20000)showAudit(null)},5000);
 </script>
