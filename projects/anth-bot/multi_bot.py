@@ -336,12 +336,32 @@ def us_bell_guard(t_ms: int) -> str | None:
     return None
 
 
-def quantize_dec(value: float, unit_str: str, up: bool = False):
-    v = Decimal(str(value))
-    u = Decimal(str(unit_str))
+def quantize_dec(value, unit_str: str, up: bool = False):
+    v = value if isinstance(value, Decimal) else Decimal(str(value))
+    u = unit_str if isinstance(unit_str, Decimal) else Decimal(str(unit_str))
     q = v / u
     steps = int(q.to_integral_value(rounding=ROUND_UP if up else ROUND_DOWN))
     return format(steps * u, "f"), steps
+
+
+def iron_hedge_bound(filled_px: float, tick: Decimal, buy_hedge: bool) -> Decimal:
+    """Exact Decimal Iron Law #1 bound for the hedge leg:
+    buy_hedge=True  -> largest tick-aligned price strictly < filled_px
+    buy_hedge=False -> smallest tick-aligned price strictly > filled_px
+    Prevents IEEE-754 float drift (e.g. 86.8 - 0.01 = 86.78999999999999 -> 86.78).
+    """
+    px_d = Decimal(f"{float(filled_px):.12g}")
+    t_d = tick if isinstance(tick, Decimal) else Decimal(str(tick))
+    q = px_d / t_d
+    steps = int(q.to_integral_value(rounding=ROUND_DOWN if buy_hedge else ROUND_UP))
+    cand = steps * t_d
+    if buy_hedge:
+        if cand >= px_d:
+            cand -= t_d
+    else:
+        if cand <= px_d:
+            cand += t_d
+    return cand
 
 
 def hl_fmt_px(px: float, sz_dec: int, is_buy: bool) -> float:
@@ -7548,15 +7568,17 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
             try:
                 _mtick = Decimal("0.01") if _mleg == "xyz" else (
                     Decimal(1).scaleb(-int(specs[_mleg][sym]["px_dec"])) if _mleg == "lt" else specs[_mleg][sym]["tick"])
-                _mtick_f = float(_mtick)
-                _miron = (_fpx - _mtick_f) if _mbuy else (_fpx + _mtick_f)
+                _miron_dec = iron_hedge_bound(_fpx, _mtick, _mbuy)
                 await V.refresh_one_book(sym, _mleg)
                 _mb, _ma, _ = B.top(sym, _mleg)
                 _mref = (_ma if _mbuy else _mb) or 0.0
-                _can_m = (_ma is not None and _ma > 0 and _ma <= _miron) if _mbuy else (_mb is not None and _mb > 0 and _mb >= _miron)
+                _ma_dec = Decimal(f"{float(_ma):.12g}") if (_ma is not None and _ma > 0) else None
+                _mb_dec = Decimal(f"{float(_mb):.12g}") if (_mb is not None and _mb > 0) else None
+                _can_m = (_ma_dec is not None and _ma_dec <= _miron_dec) if _mbuy else (_mb_dec is not None and _mb_dec >= _miron_dec)
                 if _can_m:
-                    _mlim_f = min(_mref * 1.0012, _miron) if _mbuy else max(_mref * 0.9988, _miron)
-                    _mlim_dec = Decimal(quantize_dec(_mlim_f, str(_mtick), up=not _mbuy)[0])
+                    _mref_cush = Decimal(f"{float(_mref * (1.0012 if _mbuy else 0.9988)):.12g}")
+                    _mlim_raw = min(_mref_cush, _miron_dec) if _mbuy else max(_mref_cush, _miron_dec)
+                    _mlim_dec = Decimal(quantize_dec(_mlim_raw, _mtick, up=not _mbuy)[0])
                     if (float(_mlim_dec) < _fpx) if _mbuy else (float(_mlim_dec) > _fpx):
                         _mord = entry_order_intent(intent, "opening", _mleg, qty, _mbuy, "IOC", persist=False)
                         _mord["feePct"] = entry_order_fee(sym, _mleg, False)
@@ -7667,16 +7689,16 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
         l2_bid, l2_ask, _ = B.top(sym, leg2)
         ref2_now = (l2_ask if buy2 else l2_bid) or ref2
         # v7.3 Iron Law #1: NEVER allow Buy-High / Sell-Low! Leg 2 cushion + retry are STRICTLY clamped so buy_px < sell_px always.
-        h_lim_f = float(hedge_limit)
-        tick2_f = float(hedge_tick)
-        iron_bound = (float(px1) - tick2_f) if buy2 else (float(px1) + tick2_f)
+        iron_bound_dec = iron_hedge_bound(px1, hedge_tick, buy2)
         if buy2 and l2_ask and l2_ask > 0:
-            exec_lim2 = min(max(h_lim_f, float(l2_ask) * 1.0010), iron_bound)
+            _l2_cush = Decimal(f"{float(l2_ask) * 1.0010:.12g}")
+            exec_lim2_raw = min(max(hedge_limit, _l2_cush), iron_bound_dec)
         elif (not buy2) and l2_bid and l2_bid > 0:
-            exec_lim2 = max(min(h_lim_f, float(l2_bid) * 0.9990), iron_bound)
+            _l2_cush = Decimal(f"{float(l2_bid) * 0.9990:.12g}")
+            exec_lim2_raw = max(min(hedge_limit, _l2_cush), iron_bound_dec)
         else:
-            exec_lim2 = min(h_lim_f, iron_bound) if buy2 else max(h_lim_f, iron_bound)
-        exec_lim2_dec = Decimal(quantize_dec(exec_lim2, str(hedge_tick), up=not buy2)[0])
+            exec_lim2_raw = min(hedge_limit, iron_bound_dec) if buy2 else max(hedge_limit, iron_bound_dec)
+        exec_lim2_dec = Decimal(quantize_dec(exec_lim2_raw, hedge_tick, up=not buy2)[0])
         rescue_used = (not l2_ask or exec_lim2_dec>hedge_limit) if buy2 else (
             not l2_bid or exec_lim2_dec<hedge_limit)
         second = entry_order_intent(intent, "opening", leg2, q_filled, buy2, "IOC", persist=False)
@@ -7710,10 +7732,13 @@ async def open_pair_trade(ev: dict, track: str = "taker"):
                     await V.refresh_one_book(sym, leg2)
                     nb2, na2, _ = B.top(sym, leg2)
                     retry_ref = (na2 if buy2 else nb2) or ref2_now
-                    can_iron_retry = (na2 is not None and na2 <= iron_bound) if buy2 else (nb2 is not None and nb2 >= iron_bound)
+                    _na2_dec = Decimal(f"{float(na2):.12g}") if (na2 is not None and na2 > 0) else None
+                    _nb2_dec = Decimal(f"{float(nb2):.12g}") if (nb2 is not None and nb2 > 0) else None
+                    can_iron_retry = (_na2_dec is not None and _na2_dec <= iron_bound_dec) if buy2 else (_nb2_dec is not None and _nb2_dec >= iron_bound_dec)
                     if can_iron_retry:
-                        retry_lim_f = min(max(float(exec_lim2_dec) + tick2_f, retry_ref * 1.0015), iron_bound) if buy2 else max(min(float(exec_lim2_dec) - tick2_f, retry_ref * 0.9985), iron_bound)
-                        retry_lim_dec = Decimal(quantize_dec(retry_lim_f, str(hedge_tick), up=not buy2)[0])
+                        _retry_cush = Decimal(f"{float(retry_ref) * (1.0015 if buy2 else 0.9985):.12g}")
+                        retry_lim_raw = min(max(exec_lim2_dec + hedge_tick, _retry_cush), iron_bound_dec) if buy2 else max(min(exec_lim2_dec - hedge_tick, _retry_cush), iron_bound_dec)
+                        retry_lim_dec = Decimal(quantize_dec(retry_lim_raw, hedge_tick, up=not buy2)[0])
                         second_r = entry_order_intent(intent, "opening", leg2, rem_h, buy2, "IOC", persist=False)
                         second_r["feePct"] = entry_order_fee(sym, leg2, False)
                         second_r["limitPx"]=float(retry_lim_dec)
@@ -9138,7 +9163,7 @@ async def h_state(req):
     ))
     open_pos = [dict(sym=s, vid=v, qty=q) for s, v, q in any_open_positions()]
     payload = dict(
-        engine="equity-multi-v8.9.8-parallel-retry",
+        engine="equity-multi-v8.9.9-decimal-iron-bound",
         snapshotMs=now_ms(),latencyStages=_fast.report(),
         mode=S.mode,
         cfg=dict(S.cfg),
